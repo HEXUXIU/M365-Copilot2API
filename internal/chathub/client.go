@@ -197,29 +197,30 @@ type Account struct {
 }
 
 type Request struct {
-	Text                  string
-	Tone                  string
-	ConversationID        string
-	SessionID             string
-	Attachments           []Attachment
-	Tools                 []Tool
-	ToolChoice            any
-	MCPServerURL          string
-	DisableWebSearch      bool
-	Started               bool
-	ConversationSignature string
-	PreviousMessages      []ContextMessage
-	LicenseType           string
-	Scenario              string
-	ConnectedFederatedIDs []string
-	FeatureFlags          FeatureFlags
-	DisableMemory         bool
-	Locale                string
-	Market                string
-	TimeZone              string
-	TimeZoneOffset        int
-	DeviceOS              string
-	FirstTokenTimeout     time.Duration
+	Text                   string
+	Tone                   string
+	ConversationID         string
+	SessionID              string
+	Attachments            []Attachment
+	Tools                  []Tool
+	ToolChoice             any
+	MCPServerURL           string
+	DisableWebSearch       bool
+	DisableCodeInterpreter bool
+	Started                bool
+	ConversationSignature  string
+	PreviousMessages       []ContextMessage
+	LicenseType            string
+	Scenario               string
+	ConnectedFederatedIDs  []string
+	FeatureFlags           FeatureFlags
+	DisableMemory          bool
+	Locale                 string
+	Market                 string
+	TimeZone               string
+	TimeZoneOffset         int
+	DeviceOS               string
+	FirstTokenTimeout      time.Duration
 }
 
 type FeatureFlags struct {
@@ -1440,16 +1441,19 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"update_textdoc_response_after_streaming",
 		"deepleo_networking_timeout_10minutes_canmore",
 		"cwc_flux_image",
-		"cwc_code_interpreter",
-		"cwc_code_interpreter_amsfix",
 		"cwcfluxgptv",
 		"flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch",
 		"gptvnorm2048",
-		"cwc_code_interpreter_citation_fix",
-		"code_interpreter_interactive_charts",
-		"cwc_code_interpreter_interactive_charts_inline_image",
-		"code_interpreter_matplotlib_patching",
 		"cwc_fileupload_odb",
+	}
+	if !req.DisableCodeInterpreter {
+		optionsSets = append(optionsSets,
+			"cwc_code_interpreter",
+			"cwc_code_interpreter_amsfix",
+			"cwc_code_interpreter_citation_fix",
+			"code_interpreter_interactive_charts",
+			"cwc_code_interpreter_interactive_charts_inline_image",
+			"code_interpreter_matplotlib_patching")
 	}
 	if req.FeatureFlags.MemoryV2 {
 		optionsSets = append(optionsSets, "update_memory_plugin", "add_custom_instructions")
@@ -1463,8 +1467,6 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"flux_v3_references_entities",
 		"flux_v3_references_ci",
 		"add_filestore_filetype",
-		"cwc_code_interpreter_citation_sourceannotations",
-		"cdxcwc_code_interpreter_hallucinated_url_filter",
 		"flux_v3_image_gen_enable_dimensions",
 		"flux_v3_image_gen_enable_non_watermarked_storage",
 		"flux_v3_image_gen_enable_icon_dimensions",
@@ -1472,6 +1474,9 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"flux_v3_image_gen_enable_designer_dimensions_meta_prompting_in_system_prompts",
 		"flux_v3_image_gen_enable_story",
 		"rich_responses")
+	if !req.DisableCodeInterpreter {
+		optionsSets = append(optionsSets, "cwc_code_interpreter_citation_sourceannotations", "cdxcwc_code_interpreter_hallucinated_url_filter")
+	}
 	if req.FeatureFlags.DeepWork {
 		optionsSets = append(optionsSets, "enable_deep_work")
 	}

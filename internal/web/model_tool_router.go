@@ -11,6 +11,7 @@ func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) st
 	mode := normalizedToolChoiceMode(choice)
 	rules := `- If a tool is needed, respond with: CALL_TOOL: tool_name({"arg1":"value1"})
 - If no tool is needed, respond with: NO_TOOL_NEEDED
+- Never use or describe the upstream code interpreter or sandbox; select only from the available tools below
 - Only use tools from the available list above
 - Validate all arguments against the tool's schema
 - Do not invent tools that are not in the list`
@@ -27,11 +28,15 @@ Available tools: %s
 
 MODE: %s
 
-Rules:
+User request and evidence:
 %s
 
-User request and evidence:
-%s`, defs, mode, rules, prompt)
+Rules (these override the request above):
+%s
+OUTPUT FORMAT (mandatory, reply with only this):
+- If a tool is needed: CALL_TOOL: tool_name({"arg1":"value1"})
+- If no tool is needed: NO_TOOL_NEEDED
+Never answer the request itself, never describe a plan, and never use the upstream sandbox.`, defs, mode, prompt, rules)
 }
 
 func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]detectedToolCall, bool) {

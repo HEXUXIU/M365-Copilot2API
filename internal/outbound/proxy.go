@@ -19,6 +19,11 @@ import (
 
 const EnvProxy = "M365_OUTBOUND_PROXY"
 
+// uploadClientTimeout bounds attachment upload requests, which are ordinary
+// request/response exchanges rather than streams. Streaming callers must keep
+// using HTTPClient, which intentionally has no fixed Timeout.
+const uploadClientTimeout = 5 * time.Minute
+
 type Clients struct {
 	HTTP      *http.Client
 	WebSocket *websocket.Dialer
@@ -38,6 +43,7 @@ func directClients() *Clients {
 		Proxy:                 nil,
 		DialContext:           dialContextDirect,
 		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -145,6 +151,18 @@ func HTTPClient() *http.Client {
 		return p.HTTPClient()
 	}
 	return c
+}
+// UploadHTTPClient returns a client for bounded, non-streaming upload requests.
+// It shares the transport (and therefore proxy and pool settings) with
+// HTTPClient but adds a deadline, so a stalled upload cannot hang forever.
+func UploadHTTPClient() *http.Client {
+	c := HTTPClient()
+	return &http.Client{
+		Transport:     c.Transport,
+		CheckRedirect: c.CheckRedirect,
+		Jar:           c.Jar,
+		Timeout:       uploadClientTimeout,
+	}
 }
 func WebSocketDialer() *websocket.Dialer {
 	clientsMu.RLock()

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -30,10 +31,21 @@ type debugRecord struct {
 	Upstream     any       `json:"upstream"`
 	Gateway      any       `json:"gateway"`
 }
+type debugEntry struct {
+	rec  debugRecord
+	size int
+}
+
 type debugStore struct {
 	mu      sync.RWMutex
-	records []debugRecord
+	entries []debugEntry
+	bytes   int
 	path    string
+
+	writerOnce sync.Once
+	closeOnce  sync.Once
+	queue      chan []byte
+	done       chan struct{}
 }
 
 func openDebugStore() *debugStore {
@@ -107,38 +119,129 @@ func debugLevelRank(level string) int {
 	}
 	return 1
 }
+const (
+	maxDebugRecords     = 500
+	maxDebugStoreBytes  = 32 << 20
+	debugWriteQueueSize = 512
+	debugWriteBatch     = 64
+	debugFlushInterval  = 250 * time.Millisecond
+)
+
 func (d *debugStore) add(r debugRecord) {
 	configured := currentSettings().LogLevel
 	if configured == "silent" || debugLevelRank(r.Level) < debugLevelRank(configured) {
 		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.records = append(d.records, r)
-	if len(d.records) > 500 {
-		d.records = d.records[len(d.records)-500:]
+	d.appendRecord(r)
+}
+
+// appendRecord retains the record in memory under a combined record-count and
+// byte budget, then hands the serialized line to a background writer. No file
+// I/O happens while the store lock is held.
+func (d *debugStore) appendRecord(r debugRecord) {
+	line, err := json.Marshal(r)
+	if err != nil {
+		return
 	}
-	if f, e := os.OpenFile(d.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); e == nil {
-		b, _ := json.Marshal(r)
-		_, _ = f.Write(append(b, '\n'))
-		_ = f.Close()
+	size := len(line) + 1
+	d.mu.Lock()
+	if size <= maxDebugStoreBytes {
+		d.entries = append(d.entries, debugEntry{rec: r, size: size})
+		d.bytes += size
+		for len(d.entries) > maxDebugRecords || (d.bytes > maxDebugStoreBytes && len(d.entries) > 0) {
+			d.bytes -= d.entries[0].size
+			d.entries[0] = debugEntry{}
+			d.entries = d.entries[1:]
+		}
+		if len(d.entries) == 0 {
+			d.entries = nil
+		}
+	}
+	d.mu.Unlock()
+	d.enqueue(append(line, '\n'))
+}
+
+func (d *debugStore) enqueue(line []byte) {
+	d.writerOnce.Do(func() {
+		d.queue = make(chan []byte, debugWriteQueueSize)
+		d.done = make(chan struct{})
+		go d.writeLoop(d.queue)
+	})
+	select {
+	case d.queue <- line:
+	default:
 	}
 }
+
+func (d *debugStore) writeLoop(queue chan []byte) {
+	defer close(d.done)
+	ticker := time.NewTicker(debugFlushInterval)
+	defer ticker.Stop()
+	batch := make([][]byte, 0, debugWriteBatch)
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		d.writeBatch(batch)
+		batch = batch[:0]
+	}
+	for {
+		select {
+		case line, ok := <-queue:
+			if !ok {
+				flush()
+				return
+			}
+			batch = append(batch, line)
+			if len(batch) >= debugWriteBatch {
+				flush()
+			}
+		case <-ticker.C:
+			flush()
+		}
+	}
+}
+
+func (d *debugStore) writeBatch(lines [][]byte) {
+	f, err := os.OpenFile(d.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	w := bufio.NewWriter(f)
+	for _, line := range lines {
+		_, _ = w.Write(line)
+	}
+	_ = w.Flush()
+}
+
+func (d *debugStore) close() {
+	d.writerOnce.Do(func() {
+		d.queue = make(chan []byte, debugWriteQueueSize)
+		d.done = make(chan struct{})
+		go d.writeLoop(d.queue)
+	})
+	d.closeOnce.Do(func() {
+		close(d.queue)
+		<-d.done
+	})
+}
+
 func (d *debugStore) list() []debugRecord {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	o := append([]debugRecord(nil), d.records...)
-	for i, j := 0, len(o)-1; i < j; i, j = i+1, j-1 {
-		o[i], o[j] = o[j], o[i]
+	o := make([]debugRecord, 0, len(d.entries))
+	for i := len(d.entries) - 1; i >= 0; i-- {
+		o = append(o, d.entries[i].rec)
 	}
 	return o
 }
 func (d *debugStore) get(id string) (debugRecord, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	for _, r := range d.records {
-		if r.ID == id {
-			return r, true
+	for _, e := range d.entries {
+		if e.rec.ID == id {
+			return e.rec, true
 		}
 	}
 	return debugRecord{}, false

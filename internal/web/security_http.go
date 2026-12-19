@@ -1,9 +1,11 @@
 package web
 
 import (
+	"compress/gzip"
 	"embed"
 	"io/fs"
 	"net/http"
+	"path"
 	"strings"
 )
 
@@ -53,6 +55,80 @@ func (s *Server) rootPage(w http.ResponseWriter, r *http.Request) {
 	s.serveWebAppShell(w, r)
 }
 
+var compressibleExts = map[string]bool{
+	".js": true, ".css": true, ".html": true, ".svg": true, ".json": true,
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, params, _ := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(name), "gzip") {
+			continue
+		}
+		for _, p := range strings.Split(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") && strings.TrimSpace(v) == "0" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz      *gzip.Writer
+	encoded bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if !g.encoded && code != http.StatusNotModified && code != http.StatusNoContent {
+		g.encoded = true
+		h := g.ResponseWriter.Header()
+		h.Del("Content-Length")
+		h.Set("Content-Encoding", "gzip")
+	}
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !g.encoded {
+		g.WriteHeader(http.StatusOK)
+	}
+	return g.gz.Write(b)
+}
+
+// serveEmbeddedFile serves an embedded asset. Text assets are gzip encoded when
+// the client accepts it; Range and conditional requests keep using the
+// unmodified ServeContent path so byte-range semantics stay intact.
+func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, name string, f http.File, st fs.FileInfo) {
+	compressible := compressibleExts[strings.ToLower(path.Ext(name))]
+	if compressible {
+		w.Header().Add("Vary", "Accept-Encoding")
+	}
+	if path.Base(name) == "index.html" {
+		w.Header().Set("Cache-Control", "no-store")
+	} else if strings.HasPrefix(name, "webapp/assets/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	if compressible && r.Method == http.MethodGet && r.Header.Get("Range") == "" &&
+		w.Header().Get("Content-Encoding") == "" && acceptsGzip(r) {
+		gz := gzip.NewWriter(w)
+		gw := &gzipResponseWriter{ResponseWriter: w, gz: gz}
+		http.ServeContent(gw, r, name, st.ModTime(), f)
+		if gw.encoded {
+			_ = gz.Close()
+		}
+		return
+	}
+	http.ServeContent(w, r, name, st.ModTime(), f)
+}
+
 func (s *Server) serveLegacyPage(w http.ResponseWriter, r *http.Request, name string) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
@@ -70,7 +146,7 @@ func (s *Server) serveLegacyPage(w http.ResponseWriter, r *http.Request, name st
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	http.ServeContent(w, r, name, st.ModTime(), f)
+	serveEmbeddedFile(w, r, name, f, st)
 }
 
 func (s *Server) serveWebAppShell(w http.ResponseWriter, r *http.Request) {
@@ -86,7 +162,7 @@ func (s *Server) serveWebAppShell(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	http.ServeContent(w, r, "index.html", st.ModTime(), f)
+	serveEmbeddedFile(w, r, "webapp/index.html", f, st)
 }
 
 // serveWebApp serves the built React bundle from the embedded FS. Vite emits
@@ -113,7 +189,7 @@ func (s *Server) serveWebApp(w http.ResponseWriter, r *http.Request) {
 			defer f2.Close()
 			st2, _ := f2.Stat()
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			http.ServeContent(w, r, "index.html", st2.ModTime(), f2)
+			serveEmbeddedFile(w, r, "webapp/index.html", f2, st2)
 			return
 		}
 		http.NotFound(w, r)
@@ -132,5 +208,5 @@ func (s *Server) serveWebApp(w http.ResponseWriter, r *http.Request) {
 	} else if strings.HasSuffix(name, ".html") {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	}
-	http.ServeContent(w, r, name, st.ModTime(), f)
+	serveEmbeddedFile(w, r, name, f, st)
 }

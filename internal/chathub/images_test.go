@@ -54,3 +54,112 @@ func TestImageURLsRejectsUnsafe(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestContainsFold(t *testing.T) {
+	cases := []struct {
+		in   string
+		sub  string
+		want bool
+	}{
+		{`{"URL":1}`, "url", true},
+		{`{"ThumbnailUrl":1}`, "url", true},
+		{`{"SRC":1}`, "src", true},
+		{`{"Value":1}`, "value", true},
+		{`{"DATA":1}`, "data", true},
+		{`{"text":"hello"}`, "url", false},
+		{`{"text":"hello"}`, "src", false},
+		{`{"text":"hello"}`, "value", false},
+		{`{"text":"hello"}`, "data", false},
+		{`{"a":1}`, "url", false},
+		{"", "url", false},
+		{"ur", "url", false},
+		{`{"x":"URL"}`, "url", true},
+	}
+	for _, c := range cases {
+		if got := containsFold([]byte(c.in), c.sub); got != c.want {
+			t.Fatalf("containsFold(%q, %q) = %v, want %v", c.in, c.sub, got, c.want)
+		}
+	}
+}
+
+// candidateKeys collects every key imageURLs' walk could act on. The prefilter
+// may only skip frames that contain none of them.
+func candidateKeys(v any, out *[]string) {
+	switch x := v.(type) {
+	case []any:
+		for _, e := range x {
+			candidateKeys(e, out)
+		}
+	case map[string]any:
+		for k, e := range x {
+			lk := strings.ToLower(k)
+			if lk == "url" || lk == "imageurl" || lk == "thumbnailurl" || lk == "downloadurl" ||
+				lk == "src" || lk == "value" || lk == "data" || strings.Contains(lk, "url") {
+				*out = append(*out, k)
+			}
+			candidateKeys(e, out)
+		}
+	}
+}
+
+func TestMayContainImageKeyIsConservative(t *testing.T) {
+	frames := []string{
+		`{"type":1,"target":"update","arguments":[{"messages":[{"text":"hello world"}]}]}`,
+		`{"type":2,"item":{"result":{"message":"done"}}}`,
+		`{"type":6}`,
+		`{"type":1,"target":"update","arguments":[{"messages":[{"text":"","contentGenerationProgressList":[{"contentType":"image"}]}]}]}`,
+		`{"nested":[{"deep":{"deeper":[{"text":"no keys here"}]}}]}`,
+		`[{"a":1},{"b":[2,3]}]`,
+		`not json at all`,
+		`{"url":"https://cdn.example.com/a.png"}`,
+		`{"ImageReferenceUrls":["https://cdn.example.com/a.png"]}`,
+		`{"SRC":"https://cdn.example.com/a.png"}`,
+	}
+	for _, f := range frames {
+		raw := json.RawMessage(f)
+		if mayContainImageKey(raw) {
+			continue
+		}
+		var v any
+		if json.Unmarshal(raw, &v) != nil {
+			continue
+		}
+		var keys []string
+		candidateKeys(v, &keys)
+		if len(keys) != 0 {
+			t.Fatalf("prefilter skipped %q but walk would see keys %v", f, keys)
+		}
+	}
+}
+
+func TestImageURLsSkipsFramesWithoutImageKeys(t *testing.T) {
+	raw := []json.RawMessage{
+		json.RawMessage(`{"type":1,"target":"update","arguments":[{"messages":[{"text":"plain prose only"}]}]}`),
+		json.RawMessage(`{"src":"https://cdn.example.com/image/1.png"}`),
+	}
+	got := imageURLs(raw)
+	if len(got) != 1 || got[0] != "https://cdn.example.com/image/1.png" {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestIsImageURLDataPrefix(t *testing.T) {
+	// A data:image/ URL is accepted on the prefix alone; the previous
+	// implementation base64-decoded the whole payload and rejected malformed
+	// ones (and panicked when the comma was missing).
+	if !isImageURL("data:image/png;base64,####not-base64####") {
+		t.Fatal("malformed base64 data URL should still count as an image")
+	}
+	if !isImageURL("data:image/png") {
+		t.Fatal("data URL without a comma should not panic and should count as an image")
+	}
+	if isImageURL("data:text/plain;base64,aGk=") {
+		t.Fatal("non-image data URL must be rejected")
+	}
+	if isImageURL("http://example.com/a.png") {
+		t.Fatal("non-https URL must be rejected")
+	}
+	if !isImageURL("https://cdn.example.com/a?b=x.png&c=1") {
+		t.Fatal("https png URL with a trailing query must be accepted")
+	}
+}

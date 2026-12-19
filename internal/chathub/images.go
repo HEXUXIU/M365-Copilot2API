@@ -1,12 +1,51 @@
 package chathub
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"net/url"
 	"regexp"
 	"strings"
 )
+
+// imageExtPattern is compiled once: isImageURL runs for every candidate string
+// in every frame, and recompiling per call dominated its cost.
+var imageExtPattern = regexp.MustCompile(`\.(png|jpe?g|webp|gif)(&|$)`)
+
+// imageKeyHints are the lowercase key fragments imageURLs can act on. A frame
+// whose bytes contain none of them cannot yield an image URL, so it is skipped
+// without a full json.Unmarshal into any.
+var imageKeyHints = [...]string{"url", "src", "value", "data"}
+
+// containsFold reports whether b contains sub, comparing ASCII letters case
+// insensitively. sub must consist of lowercase ASCII letters only, which makes
+// the `|0x20` fold exact (no false positives, no false negatives).
+func containsFold(b []byte, sub string) bool {
+	n := len(sub)
+	if len(b) < n {
+		return false
+	}
+	for i := 0; i+n <= len(b); i++ {
+		j := 0
+		for ; j < n; j++ {
+			if b[i+j]|0x20 != sub[j] {
+				break
+			}
+		}
+		if j == n {
+			return true
+		}
+	}
+	return false
+}
+
+func mayContainImageKey(raw json.RawMessage) bool {
+	for _, hint := range imageKeyHints {
+		if containsFold(raw, hint) {
+			return true
+		}
+	}
+	return false
+}
 
 func imageURLs(raw []json.RawMessage) []string {
 	seen := map[string]bool{}
@@ -44,6 +83,9 @@ func imageURLs(raw []json.RawMessage) []string {
 		}
 	}
 	for _, r := range raw {
+		if !mayContainImageKey(r) {
+			continue
+		}
 		var v any
 		if json.Unmarshal(r, &v) == nil {
 			walk(v)
@@ -54,8 +96,7 @@ func imageURLs(raw []json.RawMessage) []string {
 
 func isImageURL(s string) bool {
 	if strings.HasPrefix(s, "data:image/") {
-		_, err := base64.StdEncoding.DecodeString(strings.SplitN(s, ",", 2)[1])
-		return err == nil
+		return true
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Scheme != "https" {
@@ -67,6 +108,5 @@ func isImageURL(s string) bool {
 	if strings.Contains(p, "image") {
 		return true
 	}
-	re := regexp.MustCompile(`\.(png|jpe?g|webp|gif)(&|$)`)
-	return re.MatchString(p)
+	return imageExtPattern.MatchString(p)
 }

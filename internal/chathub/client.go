@@ -1,6 +1,7 @@
 package chathub
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -885,15 +886,14 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 			firstServiceResponse = true
 			ts.FirstServiceResponseReceived = time.Now().UTC().Format(time.RFC3339Nano)
 		}
-		for _, part := range strings.Split(string(read.msg), rs) {
-			part = strings.TrimSpace(part)
-			if part == "" {
+		for _, frame := range bytes.Split(read.msg, []byte(rs)) {
+			b := bytes.TrimSpace(frame)
+			if len(b) == 0 {
 				continue
 			}
 			if chTrace {
-				log.Printf("[trace:ws] frame_len=%d preview=%q", len(part), truncate(part, 120))
+				log.Printf("[trace:ws] frame_len=%d preview=%q", len(b), truncate(string(b), 120))
 			}
-			b := []byte(part)
 			events = append(events, json.RawMessage(b))
 			var obj map[string]any
 			if err := json.Unmarshal(b, &obj); err != nil {
@@ -932,8 +932,8 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						if ev.Kind == "reasoning" {
 							reasoningBuf.WriteString(ev.Text)
 						}
-						ev.Raw = eventRaw(arg)
 						if ev.Kind != "text" && onEvent != nil {
+							ev.Raw = eventRaw(arg)
 							if err := onEvent(ev); err != nil {
 								return Result{}, err
 							}
@@ -1289,6 +1289,68 @@ func (c *Client) downloadClient() *http.Client {
 	}
 }
 
+const upperHex = "0123456789ABCDEF"
+
+// queryEscapedLen returns len(url.QueryEscape(s)) without building the result.
+// QueryEscape is byte-wise, so streaming the payload in chunks produces exactly
+// the same bytes as escaping the whole string.
+func queryEscapedLen(s string) int {
+	n := len(s)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case c == '-', c == '_', c == '.', c == '~', c == ' ':
+		default:
+			n += 2
+		}
+	}
+	return n
+}
+
+func appendQueryEscaped(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+			dst = append(dst, c)
+		case c == '-', c == '_', c == '.', c == '~':
+			dst = append(dst, c)
+		case c == ' ':
+			dst = append(dst, '+')
+		default:
+			dst = append(dst, '%', upperHex[c>>4], upperHex[c&15])
+		}
+	}
+	return dst
+}
+
+// queryEscapeReader streams url.QueryEscape(s) without materialising it.
+type queryEscapeReader struct {
+	s   string
+	off int
+	buf []byte
+	esc []byte
+}
+
+func (q *queryEscapeReader) Read(p []byte) (int, error) {
+	for len(q.esc) == 0 {
+		if q.off >= len(q.s) {
+			return 0, io.EOF
+		}
+		end := q.off + 32<<10
+		if end > len(q.s) {
+			end = len(q.s)
+		}
+		q.buf = appendQueryEscaped(q.buf[:0], q.s[q.off:end])
+		q.esc = q.buf
+		q.off = end
+	}
+	n := copy(p, q.esc)
+	q.esc = q.esc[n:]
+	return n, nil
+}
+
 func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversationID string, attachments []Attachment) error {
 	imageCount := 0
 	for i := range attachments {
@@ -1339,24 +1401,36 @@ func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversatio
 		if _, err := base64.StdEncoding.DecodeString(encoded); err != nil {
 			return fmt.Errorf("decode image: %w", err)
 		}
-		form := url.Values{}
-		form.Set("scenario", "UploadImage")
-		form.Set("conversationId", conversationID)
+		formHead := "FileBase64=" + url.QueryEscape(imageData[:comma+1])
+		formTail := "&conversationId=" + url.QueryEscape(conversationID) +
+			"&optionsSets=cwcgptvsan" +
+			"&optionsSets=flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch" +
+			"&scenario=UploadImage"
+		if c.Trace != nil {
+			c.Trace(map[string]any{"stage": "upload_start", "index": i, "conversation_id": conversationID, "mime_type": a.MimeType, "base64_length": len(encoded), "token_present": acc.AccessToken != ""})
+		}
 		// The browser sends the complete data URL in FileBase64, including the
 		// media-type prefix. UploadFile accepts this form and returns docId.
 		// Live-verified 2026-08-08: UploadFile rejects multipart bodies
 		// (HTTP 400 InvalidRequest); it requires x-www-form-urlencoded like
 		// PyRIT's httpx client sends.
-		form.Set("FileBase64", imageData)
-		if c.Trace != nil {
-			c.Trace(map[string]any{"stage": "upload_start", "index": i, "conversation_id": conversationID, "mime_type": a.MimeType, "base64_length": len(encoded), "token_present": acc.AccessToken != ""})
+		//
+		// The body is streamed rather than materialised by url.Values.Encode,
+		// which would hold a second copy of the whole base64 payload. Field
+		// order matches Encode's sorted-key output byte for byte.
+		newBody := func() io.Reader {
+			return io.MultiReader(
+				strings.NewReader(formHead),
+				&queryEscapeReader{s: encoded},
+				strings.NewReader(formTail),
+			)
 		}
-		form.Add("optionsSets", "cwcgptvsan")
-		form.Add("optionsSets", "flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch")
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://substrate.office.com/m365Copilot/UploadFile", strings.NewReader(form.Encode()))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://substrate.office.com/m365Copilot/UploadFile", newBody())
 		if err != nil {
 			return err
 		}
+		req.ContentLength = int64(len(formHead) + queryEscapedLen(encoded) + len(formTail))
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(newBody()), nil }
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		if acc.AccessToken != "" {
 			req.Header.Set("Authorization", "Bearer "+acc.AccessToken)

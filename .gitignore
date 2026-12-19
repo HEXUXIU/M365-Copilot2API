@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 accounts.json
+accounts.csv
+accounts.*.csv
 *.token
 *.tokens
 *.har

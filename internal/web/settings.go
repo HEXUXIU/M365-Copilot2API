@@ -130,7 +130,10 @@ var openSettingsStore = sync.OnceValue(func() *settingsStore {
 	s := &settingsStore{path: settingsPath(), v: defaultRuntimeSettings()}
 	if b, e := os.ReadFile(s.path); e == nil {
 		_ = json.Unmarshal(b, &s.v)
+	} else {
+		log.Printf("[settings] path=%s read_error=%v", s.path, e)
 	}
+	log.Printf("[settings] path=%s toolPlanningMode=%q", s.path, s.v.ToolPlanningMode)
 	if e := validateSettings(s.v); e != nil {
 		log.Printf("[settings] invalid persisted settings: %v", e)
 	}

@@ -41,6 +41,10 @@ type streamToolDetector struct {
 
 	holdAll bool
 
+	// lineDirty records whether non-whitespace has already been released on the
+	// current line, so a "{" that starts the buffer can still be judged.
+	lineDirty bool
+
 	fenceCalls []detectedToolCall
 	jsonCalls  []detectedToolCall
 	raw        []string
@@ -137,7 +141,7 @@ func (d *streamToolDetector) scan() int {
 		} else if i := strings.Index(rest, "```"); i >= 0 {
 			openIdx = from + i
 		}
-		if d.shell != "" {
+		if !d.inFence && d.shell != "" {
 			if i := strings.IndexByte(rest, '{'); i >= 0 {
 				jsonIdx = from + i
 			}
@@ -157,7 +161,7 @@ func (d *streamToolDetector) scan() int {
 				return at
 			}
 			line := d.pending[at : at+nl]
-			if call, ok := d.jsonCandidate(line); ok {
+			if call, ok := d.jsonCandidate(line, at); ok {
 				d.jsonCalls = append(d.jsonCalls, call)
 				d.raw = append(d.raw, line)
 				d.holdAll = true
@@ -253,27 +257,47 @@ func (d *streamToolDetector) tagIsCandidate(tag string) bool {
 	return d.allowed[tag] && toolChoiceAllows(d.choice, tag)
 }
 
-// jsonCandidate mirrors the bare-JSON fallback of fencedToolCalls: a single
-// line holding an object with a non-empty "command" field.
-func (d *streamToolDetector) jsonCandidate(line string) (detectedToolCall, bool) {
-	braceEnd := strings.LastIndex(line, "}")
-	if braceEnd < 0 {
+// jsonCandidate mirrors the tightened bare-JSON fallback of fencedToolCalls:
+// the object must balance inside this one line, stand alone on it, and carry a
+// non-empty string "command". An object quoted inside a sentence or a fence is
+// the model describing a payload, not asking for a command to run.
+func (d *streamToolDetector) jsonCandidate(line string, at int) (detectedToolCall, bool) {
+	if !d.jsonLineCleanBefore(at) {
 		return detectedToolCall{}, false
 	}
-	raw := line[:braceEnd+1]
-	if !strings.Contains(raw, `"command"`) {
+	end := jsonObjectEnd(line, 0)
+	if end < 0 {
 		return detectedToolCall{}, false
+	}
+	for j := end; j < len(line); j++ {
+		if !isJSONSpace(line[j]) {
+			return detectedToolCall{}, false
+		}
 	}
 	var obj map[string]any
-	if json.Unmarshal([]byte(raw), &obj) != nil {
+	if json.Unmarshal([]byte(line[:end]), &obj) != nil {
 		return detectedToolCall{}, false
 	}
-	cmd, ok := obj["command"]
-	if !ok || cmd == "" {
+	cmd, ok := obj["command"].(string)
+	if !ok || strings.TrimSpace(cmd) == "" {
 		return detectedToolCall{}, false
 	}
 	args, _ := json.Marshal(map[string]any{"command": cmd, "timeout": obj["timeout"], "workdir": obj["workdir"]})
 	return detectedToolCall{ID: callID(d.shell, string(args), 0), Type: "function", Name: d.shell, Arguments: args}, true
+}
+
+// jsonLineCleanBefore reports whether only whitespace precedes pending[at] on
+// its line. Bytes already released from the buffer are covered by lineDirty.
+func (d *streamToolDetector) jsonLineCleanBefore(at int) bool {
+	for j := at - 1; j >= 0; j-- {
+		if d.pending[j] == '\n' {
+			return true
+		}
+		if !isJSONSpace(d.pending[j]) {
+			return false
+		}
+	}
+	return !d.lineDirty
 }
 
 func (d *streamToolDetector) tailHold(from int) int {
@@ -299,6 +323,15 @@ func (d *streamToolDetector) release(hold int) string {
 	}
 	out := d.pending[:hold]
 	d.pending = d.pending[hold:]
+	for i := 0; i < len(out); i++ {
+		if out[i] == '\n' {
+			d.lineDirty = false
+			continue
+		}
+		if !isJSONSpace(out[i]) {
+			d.lineDirty = true
+		}
+	}
 	d.pos = shiftStreamToolIndex(d.pos, hold)
 	d.fenceOpen = shiftStreamToolIndex(d.fenceOpen, hold)
 	d.fenceBody = shiftStreamToolIndex(d.fenceBody, hold)

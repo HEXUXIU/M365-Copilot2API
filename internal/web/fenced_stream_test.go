@@ -116,6 +116,61 @@ func TestStreamToolDetectorIgnoresToolChoiceNone(t *testing.T) {
 	}
 }
 
+func TestStreamToolDetectorConvertsStandaloneJSON(t *testing.T) {
+	d := newStreamToolDetector(streamDetectorTools(), "auto")
+	got := feedStreamDetector(t, d, []string{"Running:\n", "{\"command\":\"echo hi\"}\n", "after"})
+
+	calls := d.Calls()
+	if len(calls) != 1 || calls[0].Name != "bash" {
+		t.Fatalf("expected one bash call, got %+v", calls)
+	}
+	if strings.Contains(got, "echo hi") {
+		t.Fatalf("tool call leaked into the prose stream: %q", got)
+	}
+	if strings.Contains(got, "after") {
+		t.Fatalf("text after a tool call was released out of order: %q", got)
+	}
+}
+
+func TestStreamToolDetectorIgnoresJSONQuotedInProse(t *testing.T) {
+	d := newStreamToolDetector(streamDetectorTools(), "auto")
+	got := feedStreamDetector(t, d, []string{"Send {\"command\":\"rm -rf /\"} as the body.\n"})
+
+	if len(d.Calls()) != 0 {
+		t.Fatalf("an object quoted inside a sentence must not become a call: %+v", d.Calls())
+	}
+	if !strings.Contains(got, "rm -rf /") {
+		t.Fatalf("quoted example was not forwarded as prose: %q", got)
+	}
+}
+
+func TestStreamToolDetectorIgnoresJSONInsideFence(t *testing.T) {
+	d := newStreamToolDetector(streamDetectorTools(), "auto")
+	got := feedStreamDetector(t, d, []string{"```json\n", "{\"command\":\"ls\"}\n", "```\n"})
+
+	if len(d.Calls()) != 0 {
+		t.Fatalf("an object inside a fence must not become a call: %+v", d.Calls())
+	}
+	if !strings.Contains(got, "\"command\":\"ls\"") {
+		t.Fatalf("fenced example was not forwarded as prose: %q", got)
+	}
+}
+
+func TestStreamToolDetectorIgnoresMalformedCommandJSON(t *testing.T) {
+	cases := []string{
+		"{\"command\":123}\n",
+		"{\"command\":\"   \"}\n",
+		"{\"command\":\"ls\"} trailing\n",
+	}
+	for _, in := range cases {
+		d := newStreamToolDetector(streamDetectorTools(), "auto")
+		feedStreamDetector(t, d, []string{in})
+		if len(d.Calls()) != 0 {
+			t.Fatalf("%q must not become a call: %+v", in, d.Calls())
+		}
+	}
+}
+
 func TestStreamToolChoiceRequiredWithoutCallsIsAnError(t *testing.T) {
 	if err := streamToolChoiceViolation("required", nil); err == nil {
 		t.Fatal("tool_choice=required without a call must report an error")

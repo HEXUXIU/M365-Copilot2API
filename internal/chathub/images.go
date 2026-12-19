@@ -94,9 +94,43 @@ func imageURLs(raw []json.RawMessage) []string {
 	return out
 }
 
+// isStdBase64Payload reports whether s decodes cleanly under
+// base64.StdEncoding, without allocating the decoded bytes. It mirrors the
+// decoder's acceptance rules: CR/LF are ignored, padding may only trail the
+// data, at most two '=' are allowed, and the remaining length must be a
+// multiple of four.
+func isStdBase64Payload(s string) bool {
+	n, pad := 0, 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\r' || c == '\n' {
+			continue
+		}
+		switch {
+		case c == '=':
+			pad++
+			if pad > 2 {
+				return false
+			}
+		case 'A' <= c && c <= 'Z', 'a' <= c && c <= 'z', '0' <= c && c <= '9', c == '+', c == '/':
+			if pad > 0 {
+				return false
+			}
+		default:
+			return false
+		}
+		n++
+	}
+	return n%4 == 0
+}
+
 func isImageURL(s string) bool {
 	if strings.HasPrefix(s, "data:image/") {
-		return true
+		comma := strings.IndexByte(s, ',')
+		if comma < 0 {
+			return false
+		}
+		return isStdBase64Payload(s[comma+1:])
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Scheme != "https" {

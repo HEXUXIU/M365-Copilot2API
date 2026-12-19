@@ -1,6 +1,7 @@
 package chathub
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -144,14 +145,14 @@ func TestImageURLsSkipsFramesWithoutImageKeys(t *testing.T) {
 }
 
 func TestIsImageURLDataPrefix(t *testing.T) {
-	// A data:image/ URL is accepted on the prefix alone; the previous
-	// implementation base64-decoded the whole payload and rejected malformed
-	// ones (and panicked when the comma was missing).
-	if !isImageURL("data:image/png;base64,####not-base64####") {
-		t.Fatal("malformed base64 data URL should still count as an image")
+	if isImageURL("data:image/png;base64,####not-base64####") {
+		t.Fatal("malformed base64 data URL must be rejected")
 	}
-	if !isImageURL("data:image/png") {
-		t.Fatal("data URL without a comma should not panic and should count as an image")
+	if isImageURL("data:image/png") {
+		t.Fatal("data URL without a comma must be rejected without panicking")
+	}
+	if !isImageURL("data:image/png;base64,aGVsbG8=") {
+		t.Fatal("well-formed base64 data URL must count as an image")
 	}
 	if isImageURL("data:text/plain;base64,aGk=") {
 		t.Fatal("non-image data URL must be rejected")
@@ -161,5 +162,20 @@ func TestIsImageURLDataPrefix(t *testing.T) {
 	}
 	if !isImageURL("https://cdn.example.com/a?b=x.png&c=1") {
 		t.Fatal("https png URL with a trailing query must be accepted")
+	}
+}
+
+func TestIsStdBase64PayloadMatchesDecoder(t *testing.T) {
+	cases := []string{
+		"", "aGVsbG8=", "aGVsbG8", "aGVsbG9=", "a===", "QQ==QQ", "####",
+		"aGVs\nbG8=", "Zm9vYmFy", "Zm9vYmFy=", "Zm9vYmF", "a-_b", "aGVsbG8==",
+		strings.Repeat("aB+/", 1000) + "QQ==",
+	}
+	for _, payload := range cases {
+		_, err := base64.StdEncoding.DecodeString(payload)
+		want := err == nil
+		if got := isStdBase64Payload(payload); got != want {
+			t.Fatalf("isStdBase64Payload(%q) = %v, decoder says %v", payload, got, want)
+		}
 	}
 }

@@ -106,6 +106,14 @@ func TestFencedWorkspaceShellIsStructuredToolCall(t *testing.T) {
 	}
 }
 
+func TestFallbackUnclosedBraceDoesNotHideLaterCall(t *testing.T) {
+	text := "A regex such as {\\d+ leaves a brace open.\n{\"command\":\"ls -la\"}\n"
+	cmd, ok := fallbackCommand(t, text, bashTools())
+	if !ok || cmd != "ls -la" {
+		t.Fatalf("a call after an unclosed brace must still convert, got %q ok=%v", cmd, ok)
+	}
+}
+
 func TestFencedBashNotConvertedWhenUndeclared(t *testing.T) {
 	// Issue #12: no bash tool declared -> code blocks must stay as text.
 	calls := fencedToolCalls("```powershell\nGet-Process\n```", nil, "auto")

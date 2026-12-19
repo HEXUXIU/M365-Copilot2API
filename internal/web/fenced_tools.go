@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -68,21 +69,16 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 	// fence: a model quoting an example payload in prose or in a ```json block
 	// is describing the API, not asking for a command to run.
 	if len(out) == 0 && shell != "" {
-		for i := 0; i < len(text); i++ {
-			if text[i] != '{' || insideFence(text, i) {
+		marks := fenceMarkers(text)
+		for _, span := range jsonObjectSpans(text) {
+			if insideFenceAt(marks, span.start) {
 				continue
 			}
-			end := jsonObjectEnd(text, i)
-			if end < 0 {
-				break
-			}
-			start := i
-			i = end - 1
-			if !standaloneJSON(text, start, end) {
+			if !standaloneJSON(text, span.start, span.end) {
 				continue
 			}
 			var obj map[string]any
-			if json.Unmarshal([]byte(text[start:end]), &obj) != nil {
+			if json.Unmarshal([]byte(text[span.start:span.end]), &obj) != nil {
 				continue
 			}
 			cmd, ok := obj["command"].(string)
@@ -95,6 +91,72 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 		}
 	}
 	return out
+}
+
+// jsonSpan is a "{" together with the offset just past its matching "}".
+type jsonSpan struct {
+	start int
+	end   int
+}
+
+// jsonObjectSpans pairs every "{" in text with its matching "}" in a single
+// pass, honouring string literals and escapes. An opening brace that never
+// closes is dropped without hiding the objects that follow it, and a span that
+// sits inside another span is dropped so only outermost objects are reported.
+func jsonObjectSpans(text string) []jsonSpan {
+	var spans []jsonSpan
+	var stack []int
+	inString, escaped := false, false
+	for j := 0; j < len(text); j++ {
+		c := text[j]
+		// An outermost object is scanned from a clean state, so an unbalanced
+		// quote earlier in the prose cannot hide a real call.
+		if c == '{' && len(stack) == 0 {
+			inString, escaped = false, false
+			stack = append(stack, j)
+			continue
+		}
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			stack = append(stack, j)
+		case '}':
+			if len(stack) == 0 {
+				continue
+			}
+			start := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			spans = append(spans, jsonSpan{start: start, end: j + 1})
+		}
+	}
+	sort.Slice(spans, func(a, b int) bool {
+		if spans[a].start == spans[b].start {
+			return spans[a].end > spans[b].end
+		}
+		return spans[a].start < spans[b].start
+	})
+	var outer []jsonSpan
+	covered := 0
+	for _, s := range spans {
+		if s.start < covered {
+			continue
+		}
+		outer = append(outer, s)
+		covered = s.end
+	}
+	return outer
 }
 
 // jsonObjectEnd returns the index just past the object that starts at text[i],
@@ -150,7 +212,22 @@ func isJSONSpace(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r'
 }
 
-// insideFence reports whether offset i falls inside a ``` block, closed or not.
-func insideFence(text string, i int) bool {
-	return strings.Count(text[:i], "```")%2 == 1
+// fenceMarkers returns the offsets of every "```" marker in text.
+func fenceMarkers(text string) []int {
+	var marks []int
+	for from := 0; ; {
+		i := strings.Index(text[from:], "```")
+		if i < 0 {
+			break
+		}
+		marks = append(marks, from+i)
+		from += i + len("```")
+	}
+	return marks
+}
+
+// insideFenceAt reports whether offset i falls inside a ``` block, closed or
+// not, using markers that were collected once for the whole text.
+func insideFenceAt(marks []int, i int) bool {
+	return sort.SearchInts(marks, i-2)%2 == 1
 }

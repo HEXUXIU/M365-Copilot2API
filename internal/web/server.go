@@ -329,8 +329,8 @@ func (s *Server) InitM365CloudClient() {
 // keepPoolWarm re-warms the accounts most likely to serve the next requests,
 // in least-recently-warmed order, skipping cooled-down and picked-over ones.
 // Each account holds at most maxPoolPerKey*concurrency shed-load margin of
-// warmed sockets, but never more than it can actually use before the 2-minute
-// TTL expires.
+// warmed sockets, but never more than it can actually use before a pooled
+// socket goes stale.
 func (s *Server) keepPoolWarm() {
 	if s.chat == nil || s.chat.Pool == nil {
 		return
@@ -378,7 +378,8 @@ func (s *Server) keepPoolWarm() {
 		return s.warmGeneration(cands[i].ID) < s.warmGeneration(cands[j].ID)
 	})
 	// Refill only the neediest accounts, capped so a cold start does not dump
-	// dozens of handshakes at once; the keeper runs every 90s and tops up again.
+	// dozens of handshakes at once; the keeper runs every poolKeeperInterval
+	// and tops up again.
 	budget := 8
 	for _, acc := range cands {
 		if budget <= 0 {
@@ -453,8 +454,8 @@ func (s *Server) PoolWarmStats() map[string]any {
 // poolRefillNeed returns how many sockets this account still needs so that it
 // can serve in-flight plus queued demand from the pool instead of dialing.
 // It is intentionally conservative: at most maxPoolPerKey*concurrency shed-load
-// slots, and never more than the account can plausibly consume within one
-// 2-minute TTL.
+// slots, and never more than the account can plausibly consume before a pooled
+// socket goes stale.
 func (s *Server) poolRefillNeed(acc auth.AccountToken) int {
 	client := s.accountClient(acc.ID)
 	if client == nil || client.Pool == nil {
@@ -469,12 +470,17 @@ func (s *Server) poolRefillNeed(acc auth.AccountToken) int {
 	return need
 }
 
+// poolKeeperInterval must stay below chathub.PoolIdleTTL: a warmed socket is
+// evicted once it has been idle that long, so a slower keeper would always find
+// the pool empty again and every request would pay a fresh dial.
+const poolKeeperInterval = 20 * time.Second
+
 // StartPoolKeeper keeps a small set of pooled WebSocket connections warm so the
 // first request of a session does not pay a fresh dial. It stops when ctx is
 // cancelled during shutdown.
 func (s *Server) StartPoolKeeper(ctx context.Context) {
 	go func() {
-		t := time.NewTicker(90 * time.Second)
+		t := time.NewTicker(poolKeeperInterval)
 		defer t.Stop()
 		for {
 			select {

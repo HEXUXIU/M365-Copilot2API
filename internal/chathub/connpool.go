@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -27,6 +28,11 @@ const (
 	poolIdleTTL = 30 * time.Second
 )
 
+// PoolIdleTTL is exported so the keep-alive loop can run more often than a
+// pooled socket stays fresh; otherwise the pool is empty again before the
+// next refill.
+const PoolIdleTTL = poolIdleTTL
+
 // MaxPoolPerKey is the number of idle connections kept per account. Exported so
 // the keep-alive loop refills only to the pool's real capacity.
 const MaxPoolPerKey = maxPoolPerKey
@@ -37,6 +43,12 @@ type ConnPool struct {
 	dialer *websocket.Dialer
 	header http.Header
 	stop   chan struct{}
+
+	hits         atomic.Uint64
+	misses       atomic.Uint64
+	evicted      atomic.Uint64
+	writeRetries atomic.Uint64
+	readRetries  atomic.Uint64
 }
 
 func NewConnPool(dialer *websocket.Dialer, header http.Header) *ConnPool {
@@ -52,16 +64,45 @@ func NewConnPool(dialer *websocket.Dialer, header http.Header) *ConnPool {
 
 func (p *ConnPool) key(oid, tid string) string { return oid + "|" + tid }
 
+func freshConn(pc *pooledConn, now time.Time) bool {
+	return pc.handshook && now.Sub(pc.created) < poolMaxAge && now.Sub(pc.lastUsed) < poolIdleTTL
+}
+
+// freshCountLocked counts only connections a request could still be handed,
+// which is the same rule Idle() and Take() apply.
+func (p *ConnPool) freshCountLocked(key string, now time.Time) int {
+	n := 0
+	for _, pc := range p.conns[key] {
+		if freshConn(pc, now) {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *ConnPool) noteWriteRetry() {
+	if p != nil {
+		p.writeRetries.Add(1)
+	}
+}
+
+func (p *ConnPool) noteReadRetry() {
+	if p != nil {
+		p.readRetries.Add(1)
+	}
+}
+
 func (p *ConnPool) Take(ctx context.Context, oid, tid string, wsURL string) (*websocket.Conn, bool, error) {
 	p.mu.Lock()
 	key := p.key(oid, tid)
 	now := time.Now()
 	kept := make([]*pooledConn, 0, len(p.conns[key]))
 	var candidate *websocket.Conn
+	evicted := 0
 	for _, pc := range p.conns[key] {
-		fresh := pc.handshook && now.Sub(pc.created) < poolMaxAge && now.Sub(pc.lastUsed) < poolIdleTTL
-		if !fresh {
+		if !freshConn(pc, now) {
 			pc.conn.Close()
+			evicted++
 			continue
 		}
 		if candidate == nil {
@@ -77,10 +118,17 @@ func (p *ConnPool) Take(ctx context.Context, oid, tid string, wsURL string) (*we
 	}
 	p.mu.Unlock()
 
+	if evicted > 0 {
+		p.evicted.Add(uint64(evicted))
+		log.Printf("[connpool] evicted %d stale connection(s) on take oid=%s tid=%s", evicted, oid, tid)
+	}
+
 	if candidate != nil {
+		p.hits.Add(1)
 		return candidate, true, nil
 	}
 
+	p.misses.Add(1)
 	conn, resp, err := p.dialer.DialContext(ctx, wsURL, p.header.Clone())
 	if err != nil {
 		if resp != nil {
@@ -93,16 +141,17 @@ func (p *ConnPool) Take(ctx context.Context, oid, tid string, wsURL string) (*we
 
 // DialFresh dials a brand new connection and never serves one from the pool.
 // Callers use it when a pooled connection turned out to be dead before the
-// request payload reached upstream.
-func (p *ConnPool) DialFresh(ctx context.Context, wsURL string) (*websocket.Conn, error) {
+// request payload reached upstream. The HTTP response is returned so callers
+// can keep the 429/401/403/503 classification.
+func (p *ConnPool) DialFresh(ctx context.Context, wsURL string) (*websocket.Conn, *http.Response, error) {
 	conn, resp, err := p.dialer.DialContext(ctx, wsURL, p.header.Clone())
 	if err != nil {
 		if resp != nil {
 			log.Printf("[connpool] fresh dial failed status=%d", resp.StatusCode)
 		}
-		return nil, err
+		return nil, resp, err
 	}
-	return conn, nil
+	return conn, nil, nil
 }
 
 func (p *ConnPool) Warm(ctx context.Context, acc Account, wsURL string) bool {
@@ -112,7 +161,7 @@ func (p *ConnPool) Warm(ctx context.Context, acc Account, wsURL string) bool {
 	key := p.key(acc.OID, acc.TID)
 
 	p.mu.Lock()
-	if len(p.conns[key]) >= maxPoolPerKey {
+	if p.freshCountLocked(key, time.Now()) >= maxPoolPerKey {
 		p.mu.Unlock()
 		return false
 	}
@@ -143,7 +192,7 @@ func (p *ConnPool) Warm(ctx context.Context, acc Account, wsURL string) bool {
 	_ = conn.SetReadDeadline(time.Time{})
 
 	p.mu.Lock()
-	if len(p.conns[key]) >= maxPoolPerKey {
+	if p.freshCountLocked(key, time.Now()) >= maxPoolPerKey {
 		conn.Close()
 		p.mu.Unlock()
 		return false
@@ -164,14 +213,7 @@ func (p *ConnPool) Idle(oid, tid string) int {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := time.Now()
-	n := 0
-	for _, pc := range p.conns[p.key(oid, tid)] {
-		if pc.handshook && now.Sub(pc.created) < poolMaxAge && now.Sub(pc.lastUsed) < poolIdleTTL {
-			n++
-		}
-	}
-	return n
+	return p.freshCountLocked(p.key(oid, tid), time.Now())
 }
 
 func (p *ConnPool) Discard(oid, tid string, conn *websocket.Conn) {
@@ -186,12 +228,18 @@ func (p *ConnPool) GC() {
 	now := time.Now()
 	for k, conns := range p.conns {
 		kept := conns[:0]
+		evicted := 0
 		for _, pc := range conns {
-			if now.Sub(pc.created) > poolMaxAge || now.Sub(pc.lastUsed) > poolIdleTTL {
+			if !freshConn(pc, now) {
 				pc.conn.Close()
+				evicted++
 			} else {
 				kept = append(kept, pc)
 			}
+		}
+		if evicted > 0 {
+			p.evicted.Add(uint64(evicted))
+			log.Printf("[connpool] gc evicted %d stale connection(s) key=%s", evicted, k)
 		}
 		if len(kept) == 0 {
 			delete(p.conns, k)
@@ -215,16 +263,30 @@ func (p *ConnPool) Close() {
 
 func (p *ConnPool) Stats() map[string]any {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	total := 0
 	details := make([]map[string]any, 0)
 	for k, conns := range p.conns {
 		for _, pc := range conns {
 			total++
-			details = append(details, map[string]any{"key": k, "age_ms": time.Since(pc.created).Milliseconds(), "handshook": pc.handshook})
+			details = append(details, map[string]any{
+				"key":          k,
+				"age_ms":       time.Since(pc.created).Milliseconds(),
+				"last_used_ms": time.Since(pc.lastUsed).Milliseconds(),
+				"handshook":    pc.handshook,
+			})
 		}
 	}
-	return map[string]any{"mode": "connpool", "pooled_connections": total, "details": details}
+	p.mu.Unlock()
+	return map[string]any{
+		"mode":               "connpool",
+		"pooled_connections": total,
+		"details":            details,
+		"hits":               p.hits.Load(),
+		"misses":             p.misses.Load(),
+		"evicted":            p.evicted.Load(),
+		"write_retries":      p.writeRetries.Load(),
+		"read_retries":       p.readRetries.Load(),
+	}
 }
 
 func (p *ConnPool) gcLoop() {

@@ -66,6 +66,108 @@ func newTestPool(t *testing.T, srv *wsTestServer) *ConnPool {
 	return p
 }
 
+// serveHandshakeThenDrain answers the SignalR handshake so Warm succeeds.
+func serveHandshakeThenDrain(conn *websocket.Conn) {
+	defer conn.Close()
+	if _, _, err := conn.ReadMessage(); err != nil {
+		return
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte("{}\x1e")); err != nil {
+		return
+	}
+	drain(conn)
+}
+
+func TestWarmCountsOnlyFreshConnectionsTowardsCapacity(t *testing.T) {
+	srv := newWSTestServer(t, func(conn *websocket.Conn, _ int) { serveHandshakeThenDrain(conn) })
+	p := newTestPool(t, srv)
+
+	now := time.Now()
+	stale := make([]*pooledConn, 0, maxPoolPerKey)
+	for i := 0; i < maxPoolPerKey; i++ {
+		c, _, err := websocket.DefaultDialer.Dial(srv.wsURL(), nil)
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		stale = append(stale, &pooledConn{conn: c, created: now, lastUsed: now.Add(-poolIdleTTL - time.Second), handshook: true})
+	}
+	p.conns[p.key("oid", "tid")] = stale
+
+	if n := p.Idle("oid", "tid"); n != 0 {
+		t.Fatalf("stale connections must not count as idle, got %d", n)
+	}
+	if !p.Warm(context.Background(), Account{OID: "oid", TID: "tid"}, srv.wsURL()) {
+		t.Fatal("Warm must refill when the pool only holds stale connections")
+	}
+	if n := p.Idle("oid", "tid"); n != 1 {
+		t.Fatalf("expected one fresh connection after warming, got %d", n)
+	}
+}
+
+func TestPoolCountersTrackHitsMissesAndEvictions(t *testing.T) {
+	srv := newWSTestServer(t, func(conn *websocket.Conn, _ int) { serveHandshakeThenDrain(conn) })
+	p := newTestPool(t, srv)
+
+	conn, reused, err := p.Take(context.Background(), "oid", "tid", srv.wsURL())
+	if err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+	if reused {
+		t.Fatal("an empty pool must not report a hit")
+	}
+	conn.Close()
+	if got := p.misses.Load(); got != 1 {
+		t.Fatalf("expected one miss, got %d", got)
+	}
+
+	live, _, err := websocket.DefaultDialer.Dial(srv.wsURL(), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	now := time.Now()
+	p.conns[p.key("oid", "tid")] = []*pooledConn{{conn: live, created: now, lastUsed: now, handshook: true}}
+	got, reused, err := p.Take(context.Background(), "oid", "tid", srv.wsURL())
+	if err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+	if !reused {
+		t.Fatal("a fresh pooled connection must be a hit")
+	}
+	got.Close()
+	if n := p.hits.Load(); n != 1 {
+		t.Fatalf("expected one hit, got %d", n)
+	}
+
+	old, _, err := websocket.DefaultDialer.Dial(srv.wsURL(), nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	p.conns[p.key("oid", "tid")] = []*pooledConn{{conn: old, created: now, lastUsed: now.Add(-poolIdleTTL - time.Second), handshook: true}}
+	evictedConn, _, err := p.Take(context.Background(), "oid", "tid", srv.wsURL())
+	if err != nil {
+		t.Fatalf("Take: %v", err)
+	}
+	evictedConn.Close()
+	if n := p.evicted.Load(); n != 1 {
+		t.Fatalf("expected one eviction, got %d", n)
+	}
+
+	p.noteWriteRetry()
+	p.noteReadRetry()
+	stats := p.Stats()
+	for _, k := range []string{"hits", "misses", "evicted", "write_retries", "read_retries"} {
+		if _, ok := stats[k]; !ok {
+			t.Fatalf("Stats must expose %q, got %v", k, stats)
+		}
+	}
+	if stats["hits"].(uint64) != 1 || stats["misses"].(uint64) != 2 || stats["evicted"].(uint64) != 1 {
+		t.Fatalf("unexpected counters: %v", stats)
+	}
+	if stats["write_retries"].(uint64) != 1 || stats["read_retries"].(uint64) != 1 {
+		t.Fatalf("retry counters not exposed: %v", stats)
+	}
+}
+
 func TestTakeHandsOutIdlePooledConnectionWithoutProbing(t *testing.T) {
 	srv := newWSTestServer(t, func(conn *websocket.Conn, _ int) { drain(conn) })
 	p := newTestPool(t, srv)
@@ -160,7 +262,7 @@ func TestDialFreshNeverServesAPooledConnection(t *testing.T) {
 	now := time.Now()
 	p.conns[p.key("oid", "tid")] = []*pooledConn{{conn: pooled, created: now, lastUsed: now, handshook: true}}
 
-	fresh, err := p.DialFresh(context.Background(), srv.wsURL())
+	fresh, _, err := p.DialFresh(context.Background(), srv.wsURL())
 	if err != nil {
 		t.Fatalf("DialFresh: %v", err)
 	}

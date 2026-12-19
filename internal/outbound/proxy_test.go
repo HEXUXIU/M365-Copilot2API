@@ -42,8 +42,8 @@ func TestUploadHTTPClientHasTimeoutAndSharedTransport(t *testing.T) {
 	if u.Timeout <= 0 {
 		t.Fatalf("upload client timeout=%v, want a deadline", u.Timeout)
 	}
-	if u.Timeout != uploadClientTimeout {
-		t.Fatalf("upload client timeout=%v, want %v", u.Timeout, uploadClientTimeout)
+	if u.Timeout != UploadClientTimeout {
+		t.Fatalf("upload client timeout=%v, want %v", u.Timeout, UploadClientTimeout)
 	}
 	if u.Transport == nil {
 		t.Fatal("upload client must reuse the configured transport")

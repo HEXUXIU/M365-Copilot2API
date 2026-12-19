@@ -1289,6 +1289,25 @@ func (c *Client) downloadClient() *http.Client {
 	}
 }
 
+// uploadClient returns the HTTP client used for attachment uploads. Uploads are
+// bounded request/response exchanges, so they get outbound's upload deadline
+// instead of the open-ended streaming client. A Client built around its own
+// HTTP client (bound proxy clients, tests) keeps that client's transport,
+// redirect policy and cookie jar and only gains the deadline, so proxy routing
+// is unchanged.
+func (c *Client) uploadClient() *http.Client {
+	base := c.HTTPClient
+	if base == nil {
+		return outbound.UploadHTTPClient()
+	}
+	return &http.Client{
+		Transport:     base.Transport,
+		CheckRedirect: base.CheckRedirect,
+		Jar:           base.Jar,
+		Timeout:       outbound.UploadClientTimeout,
+	}
+}
+
 const upperHex = "0123456789ABCDEF"
 
 // queryEscapedLen returns len(url.QueryEscape(s)) without building the result.
@@ -1449,7 +1468,7 @@ func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversatio
 				}
 			}
 		}
-		resp, err := c.HTTPClient.Do(req)
+		resp, err := c.uploadClient().Do(req)
 		if err != nil {
 			log.Printf("[upload] http error: %v", err)
 			continue

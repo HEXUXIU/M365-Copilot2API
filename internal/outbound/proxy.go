@@ -19,10 +19,10 @@ import (
 
 const EnvProxy = "M365_OUTBOUND_PROXY"
 
-// uploadClientTimeout bounds attachment upload requests, which are ordinary
+// UploadClientTimeout bounds attachment upload requests, which are ordinary
 // request/response exchanges rather than streams. Streaming callers must keep
 // using HTTPClient, which intentionally has no fixed Timeout.
-const uploadClientTimeout = 5 * time.Minute
+const UploadClientTimeout = 5 * time.Minute
 
 type Clients struct {
 	HTTP      *http.Client
@@ -161,7 +161,7 @@ func UploadHTTPClient() *http.Client {
 		Transport:     c.Transport,
 		CheckRedirect: c.CheckRedirect,
 		Jar:           c.Jar,
-		Timeout:       uploadClientTimeout,
+		Timeout:       UploadClientTimeout,
 	}
 }
 func WebSocketDialer() *websocket.Dialer {

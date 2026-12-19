@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 type captureRoundTripper struct {
@@ -145,6 +146,21 @@ func TestUploadAttachmentsRejectsInvalidDataURL(t *testing.T) {
 	}
 	if len(rt.bodies) != 0 {
 		t.Fatalf("invalid attachments must not reach upstream, got %d uploads", len(rt.bodies))
+	}
+}
+
+func TestUploadClientKeepsTransportAndAddsDeadline(t *testing.T) {
+	rt := &captureRoundTripper{reply: `{}`}
+	c := &Client{HTTPHeader: http.Header{}, HTTPClient: &http.Client{Transport: rt}}
+	uc := c.uploadClient()
+	if uc.Transport != http.RoundTripper(rt) {
+		t.Fatal("upload client must reuse the caller's transport")
+	}
+	if uc.Timeout != 5*time.Minute {
+		t.Fatalf("upload timeout = %v, want 5m", uc.Timeout)
+	}
+	if got := (&Client{}).uploadClient(); got.Timeout != 5*time.Minute {
+		t.Fatalf("default upload client timeout = %v", got.Timeout)
 	}
 }
 

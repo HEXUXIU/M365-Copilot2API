@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -134,11 +135,12 @@ func writeAnthropicResult(w http.ResponseWriter, model string, stream bool, src 
 	w.Header().Set("Content-Type", "text/event-stream")
 	f, _ := w.(http.Flusher)
 	aborted := false
+	emitter := newSSEEmitter(w, f)
 	emit := func(n string, v any) {
 		if aborted {
 			return
 		}
-		if err := sseWriteFrame(w, f, n, v); err != nil {
+		if err := emitter.frame(n, v); err != nil {
 			aborted = true
 		}
 	}
@@ -174,80 +176,129 @@ func writeAnthropicResult(w http.ResponseWriter, model string, stream bool, src 
 	emit("message_stop", map[string]any{"type": "message_stop"})
 }
 
+// sseEmitter writes SSE frames to one response. It keeps a single
+// ResponseController and a pooled buffer for the whole stream so that a
+// per-delta frame costs one marshal plus one write.
+type sseEmitter struct {
+	w  http.ResponseWriter
+	f  http.Flusher
+	rc *http.ResponseController
+}
+
+func newSSEEmitter(w http.ResponseWriter, f http.Flusher) *sseEmitter {
+	return &sseEmitter{w: w, f: f, rc: http.NewResponseController(w)}
+}
+
+func (e *sseEmitter) writeBytes(p []byte) error {
+	_ = e.rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	if _, err := e.w.Write(p); err != nil {
+		return err
+	}
+	if e.f != nil {
+		e.f.Flush()
+	}
+	return nil
+}
+
+func (e *sseEmitter) writeString(payload string) error {
+	_ = e.rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+	if _, err := io.WriteString(e.w, payload); err != nil {
+		return err
+	}
+	if e.f != nil {
+		e.f.Flush()
+	}
+	return nil
+}
+
+// encodeJSONInto appends the JSON form of v to b. It matches json.Marshal
+// byte for byte; the trailing newline json.Encoder adds is dropped.
+func encodeJSONInto(b *bytes.Buffer, v any) {
+	if err := json.NewEncoder(b).Encode(v); err != nil {
+		return
+	}
+	if n := b.Len(); n > 0 && b.Bytes()[n-1] == '\n' {
+		b.Truncate(n - 1)
+	}
+}
+
+func (e *sseEmitter) frame(name string, value any) error {
+	b := getResponseBuffer()
+	b.WriteString("event: ")
+	b.WriteString(name)
+	b.WriteString("\ndata: ")
+	encodeJSONInto(b, value)
+	b.WriteString("\n\n")
+	err := e.writeBytes(b.Bytes())
+	putResponseBuffer(b)
+	return err
+}
+
+func (e *sseEmitter) data(data string) error {
+	b := getResponseBuffer()
+	b.WriteString("data: ")
+	b.WriteString(data)
+	b.WriteString("\n\n")
+	err := e.writeBytes(b.Bytes())
+	putResponseBuffer(b)
+	return err
+}
+
+func (e *sseEmitter) dataJSON(value any) error {
+	b := getResponseBuffer()
+	b.WriteString("data: ")
+	encodeJSONInto(b, value)
+	b.WriteString("\n\n")
+	err := e.writeBytes(b.Bytes())
+	putResponseBuffer(b)
+	return err
+}
+
 // sseWriteFrame writes one SSE frame and flushes; a write error (client gone,
 // deadline exceeded) aborts the stream instead of leaving the handler blocked.
 func sseWriteFrame(w http.ResponseWriter, f http.Flusher, name string, value any) error {
-	b, _ := json.Marshal(value)
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
-	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, b); err != nil {
-		return err
-	}
-	if f != nil {
-		f.Flush()
-	}
-	return nil
+	return newSSEEmitter(w, f).frame(name, value)
 }
 
 // sseDataRaw writes a raw "data: ..." frame with the same write deadline.
 func sseDataRaw(w http.ResponseWriter, f http.Flusher, data string) error {
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
-		return err
-	}
-	if f != nil {
-		f.Flush()
-	}
-	return nil
+	return newSSEEmitter(w, f).data(data)
 }
 
 // sseSafeRaw writes a pre-formatted frame (e.g. ": connected" or "[DONE]").
 func sseSafeRaw(w http.ResponseWriter, f http.Flusher, payload string) error {
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
-	if _, err := fmt.Fprint(w, payload); err != nil {
-		return err
-	}
-	if f != nil {
-		f.Flush()
-	}
-	return nil
+	return newSSEEmitter(w, f).writeString(payload)
 }
 
 // sseWriter serializes all writes to one streaming response. Keepalive
 // goroutines and the main emit loop would otherwise interleave partial
 // frames on the shared ResponseWriter (net/http writes are not goroutine-safe).
 type sseWriter struct {
-	w         http.ResponseWriter
-	f         http.Flusher
+	e         *sseEmitter
 	mu        sync.Mutex
 	committed bool
 }
 
 func newSSEWriter(w http.ResponseWriter, f http.Flusher) *sseWriter {
-	return &sseWriter{w: w, f: f}
+	return &sseWriter{e: newSSEEmitter(w, f)}
+}
+
+func (s *sseWriter) commitLocked() {
+	if s.committed {
+		return
+	}
+	s.e.w.Header().Set("Content-Type", "text/event-stream")
+	s.e.w.Header().Set("Cache-Control", "no-cache")
+	s.e.w.Header().Set("Connection", "keep-alive")
+	s.e.w.Header().Set("X-Accel-Buffering", "no")
+	s.committed = true
 }
 
 func (s *sseWriter) raw(payload string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.committed {
-		s.w.Header().Set("Content-Type", "text/event-stream")
-		s.w.Header().Set("Cache-Control", "no-cache")
-		s.w.Header().Set("Connection", "keep-alive")
-		s.w.Header().Set("X-Accel-Buffering", "no")
-		s.committed = true
-	}
-	rc := http.NewResponseController(s.w)
-	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
-	if _, err := fmt.Fprint(s.w, payload); err != nil {
-		return err
-	}
-	if s.f != nil {
-		s.f.Flush()
-	}
-	return nil
+	s.commitLocked()
+	return s.e.writeString(payload)
 }
 
 func (s *sseWriter) isCommitted() bool {
@@ -257,11 +308,15 @@ func (s *sseWriter) isCommitted() bool {
 }
 
 func (s *sseWriter) data(data string) error {
-	b := getResponseBuffer()
-	b.WriteString("data: ")
-	b.WriteString(data)
-	b.WriteString("\n\n")
-	payload := b.String()
-	putResponseBuffer(b)
-	return s.raw(payload)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commitLocked()
+	return s.e.data(data)
+}
+
+func (s *sseWriter) dataJSON(value any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commitLocked()
+	return s.e.dataJSON(value)
 }

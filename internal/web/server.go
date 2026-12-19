@@ -36,6 +36,49 @@ type pendingPKCE struct {
 	RedirectURI string
 }
 
+// configuredLogLevel is the process-wide verbosity, taken from M365_LOG_LEVEL
+// (default info). Per-request timing/trace lines go through logDebugf so a
+// busy gateway does not emit log volume proportional to its QPS, while error,
+// warning and per-request summary lines keep using log.Printf.
+var configuredLogLevel = debugLevelRank(firstNonEmpty(os.Getenv("M365_LOG_LEVEL"), "info"))
+
+func logDebugf(format string, args ...any) {
+	if configuredLogLevel > debugLevelRank("debug") {
+		return
+	}
+	log.Printf(format, args...)
+}
+
+// streamDelta, streamChoice and streamChunk mirror the OpenAI streaming chunk
+// shape with fields declared in the same order encoding/json emits map keys, so
+// the serialized frame is byte-identical to the previous nested-map form.
+type streamDelta struct {
+	Content          *string `json:"content,omitempty"`
+	ReasoningContent *string `json:"reasoning_content,omitempty"`
+	Role             string  `json:"role,omitempty"`
+}
+
+type streamChoice struct {
+	Delta        streamDelta `json:"delta"`
+	FinishReason *string     `json:"finish_reason"`
+	Index        int         `json:"index"`
+}
+
+type streamChunk struct {
+	Choices []streamChoice `json:"choices"`
+	Created int64          `json:"created"`
+	ID      string         `json:"id"`
+	Model   string         `json:"model"`
+	Object  string         `json:"object"`
+}
+
+// failoverContext derives the context of one failover attempt. Every attempt
+// hangs off the same parent context, so the whole failover chain shares one
+// total deadline instead of each attempt getting a fresh ChatTimeoutSeconds.
+func (s *Server) failoverContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parent, time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+}
+
 func (s *Server) getRateLimitCooldown() time.Duration {
 	secs := s.settings.get().RateLimitCooldownSeconds
 	if secs < 5 {
@@ -240,7 +283,12 @@ func New() (*Server, error) {
 		pkce:               map[string]pendingPKCE{},
 		chat: func() *chathub.Client {
 			c := chathub.NewClient()
-			c.Trace = func(meta map[string]any) { fmt.Printf("[multimodal-trace] %s\\n", mustJSON(meta)) }
+			c.Trace = func(meta map[string]any) {
+				if configuredLogLevel > debugLevelRank("debug") {
+					return
+				}
+				log.Printf("[multimodal-trace] %s", mustJSON(meta))
+			}
 			return c
 		}(),
 		sessions:             openSessionStore(),
@@ -1729,7 +1777,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 				}
 				tried[next.ID] = true
 				attempted = append(attempted, next.ID)
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+				ctx2, cancel2 := s.failoverContext(ctx)
 				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, chathub.Request{
 					Text:                  text,
 					Tone:                  body.Tone,
@@ -1786,7 +1834,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 		} else if IsAuthFailure(err) && body.AccountID == "" && body.ConversationID == "" {
 			next, nerr := s.nextHealthyAccount(acc.ID)
 			if nerr == nil {
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+				ctx2, cancel2 := s.failoverContext(ctx)
 				defer cancel2()
 				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, chathub.Request{
 					Text:                  text,
@@ -2214,7 +2262,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	normalizeLegacyTools(&body)
 	body.ConversationID = firstNonEmpty(body.ConversationID, body.ConversationIDC)
 	body.SessionID = firstNonEmpty(body.SessionID, body.SessionIDC)
-	log.Printf("[req-trace] id=%s stage=body_parsed messages=%d tools=%d choice=%s raw_bytes=%d", requestID, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), len(raw))
+	logDebugf("[req-trace] id=%s stage=body_parsed messages=%d tools=%d choice=%s raw_bytes=%d", requestID, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), len(raw))
 	if err := validateToolConversation(body.Messages); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "tool_protocol_error", err.Error())
 		return
@@ -2249,8 +2297,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// history, and the current user turn distinguishable.
 	var prompt string
 	prompt, body.Attachments = flattenPromptMessages(body.Messages, body.Attachments)
-	log.Printf("[req-trace] id=%s stage=prompt_flattened prompt_len=%d attachments=%d", requestID, len(prompt), len(body.Attachments))
-	fmt.Printf("[multimodal-entry] messages=%d attachments=%d prompt_len=%d\n", len(body.Messages), len(body.Attachments), len(prompt))
+	logDebugf("[req-trace] id=%s stage=prompt_flattened prompt_len=%d attachments=%d", requestID, len(prompt), len(body.Attachments))
+	logDebugf("[multimodal-entry] messages=%d attachments=%d prompt_len=%d", len(body.Messages), len(body.Attachments), len(prompt))
 	prompt = strings.TrimSpace(prompt)
 	if responseFormat != nil {
 		switch responseFormat.Type {
@@ -2289,14 +2337,14 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			body.AccountID = firstNonEmpty(body.AccountID, us.AccountID)
 			body.ConversationID = us.ConversationID
 			body.SessionID = us.SessionID
-			log.Printf("[user-session] hit user=%s conversation=%s session=%s", body.User, us.ConversationID, us.SessionID)
+			logDebugf("[user-session] hit user=%s conversation=%s session=%s", body.User, us.ConversationID, us.SessionID)
 		}
 	}
 	tempSession := body.Metadata != nil && body.Metadata.CopilotTempSession
 	if tempSession {
 		body.ConversationID = ""
 		body.SessionID = ""
-		log.Printf("[temp-session] copilot_temp_session=true, clearing conversation/session for one-shot request")
+		logDebugf("[temp-session] copilot_temp_session=true, clearing conversation/session for one-shot request")
 	}
 	answerPrompt := prompt
 	fullAttachments := body.Attachments
@@ -2314,7 +2362,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			body.ConversationID = resolved.ConversationID
 			body.SessionID = resolved.SessionID
 			body.AccountID = firstNonEmpty(body.AccountID, resolved.AccountID)
-			log.Printf("[session-resolver] matched=%s conversation=%s history=%d total=%d", resolved.MatchedBy, resolved.ConversationID, resolved.HistoryLen, len(body.Messages))
+			logDebugf("[session-resolver] matched=%s conversation=%s history=%d total=%d", resolved.MatchedBy, resolved.ConversationID, resolved.HistoryLen, len(body.Messages))
 			if resolved.HistoryLen > 0 && resolved.HistoryLen < len(body.Messages) {
 				incPrompt, incAtt := flattenPromptMessages(body.Messages[resolved.HistoryLen:], nil)
 				incPrompt = strings.TrimSpace(incPrompt)
@@ -2328,7 +2376,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	if body.AccountID == "" && s.contextAffinity != nil {
 		if affID, ok := s.contextAffinity.Resolve(s, r, &body); ok && affID != "" {
 			body.AccountID = affID
-			log.Printf("[context-affinity] hit account=%s hash=%s explicit=%q", affID, contextHash(body.Messages), r.Header.Get(sessionHeaderName))
+			logDebugf("[context-affinity] hit account=%s hash=%s explicit=%q", affID, contextHash(body.Messages), r.Header.Get(sessionHeaderName))
 		}
 	}
 	accountID := body.AccountID
@@ -2370,7 +2418,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		writeUpstreamErrorWithAccount(w, err, accountID)
 		return
 	}
-	log.Printf("[account-route] selected id=%q email=%q token_present=%t oid_present=%t tid_present=%t", acc.ID, acc.Email, acc.AccessToken != "", acc.OID != "", acc.TID != "")
+	logDebugf("[account-route] selected id=%q email=%q token_present=%t oid_present=%t tid_present=%t", acc.ID, acc.Email, acc.AccessToken != "", acc.OID != "", acc.TID != "")
 	if acc.OID == "" || acc.TID == "" {
 		if o, t := extractOIDTID(acc.AccessToken); o != "" {
 			acc.OID, acc.TID = o, t
@@ -2401,13 +2449,13 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					answerPrompt = incPrompt
 					body.Attachments = incAtt
 					convReused = true
-					log.Printf("[conv-cache] hit account=%s model=%s conversation=%s cached_msgs=%d new_msgs=%d", acc.ID, convCacheModel, cached.ConversationID, cached.MessageCount, len(body.Messages))
+					logDebugf("[conv-cache] hit account=%s model=%s conversation=%s cached_msgs=%d new_msgs=%d", acc.ID, convCacheModel, cached.ConversationID, cached.MessageCount, len(body.Messages))
 				}
 			}
 		}
 	}
 	if !convReused && body.ConversationID == "" {
-		log.Printf("[conv-cache] miss account=%s model=%s", acc.ID, convCacheModel)
+		logDebugf("[conv-cache] miss account=%s model=%s", acc.ID, convCacheModel)
 	}
 
 	// Per-account overrides from the account pool batch settings.
@@ -2434,7 +2482,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			scheme = "https"
 		}
 		mcpServerURL = fmt.Sprintf("%s://%s/v1/mcp/sse", scheme, r.Host)
-		log.Printf("[mcp] tools=%d mcp_gateway=%s", len(toolMaps), mcpServerURL)
+		logDebugf("[mcp] tools=%d mcp_gateway=%s", len(toolMaps), mcpServerURL)
 	}
 	validateCalls := func(stage string, calls []detectedToolCall) ([]detectedToolCall, int) {
 		valid, rejected := validateDetectedToolCalls(calls, toolMaps, body.ToolChoice)
@@ -2458,7 +2506,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// non-streaming requests remains below until the event-level tool protocol
 	// is available end-to-end.
 	if planningMode == "router" && body.Stream && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
-		log.Printf("[req-trace] id=%s stage=router_skipped reason=streaming_inline_tool_detection tools=%d", requestID, len(toolMaps))
+		logDebugf("[req-trace] id=%s stage=router_skipped reason=streaming_inline_tool_detection tools=%d", requestID, len(toolMaps))
 	}
 	if body.Stream {
 		answerReq := buildAnswerRequest(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
@@ -2471,10 +2519,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			// native mode.
 			answerReq.DisableCodeInterpreter = true
 			answerReq.Text = modelToolStreamPrompt(answerReq.Text, toolMaps, body.ToolChoice)
-			log.Printf("[tool-router] id=%s stage=stream_prompt tools=%d choice=%s", requestID, len(toolMaps), normalizedToolChoiceMode(body.ToolChoice))
+			logDebugf("[tool-router] id=%s stage=stream_prompt tools=%d choice=%s", requestID, len(toolMaps), normalizedToolChoiceMode(body.ToolChoice))
 		}
 		answerPrompt = answerReq.Text
-		log.Printf("[req-trace] id=%s stage=answer_start prompt_len=%d native_tools=%d mcp=%s", requestID, len(answerPrompt), len(answerReq.Tools), mcpServerURL)
+		logDebugf("[req-trace] id=%s stage=answer_start prompt_len=%d native_tools=%d mcp=%s", requestID, len(answerPrompt), len(answerReq.Tools), mcpServerURL)
 		id := "chatcmpl-" + uuid.NewString()
 		model := firstNonEmpty(body.Model, "m365-copilot")
 		flusher, ok := w.(http.Flusher)
@@ -2507,6 +2555,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		var streamedTools []detectedToolCall
 		first := true
 		identityFilter := newPublicIdentityStreamFilter(model)
+		// One reusable chunk carries every delta of this stream; its fields are
+		// rewritten per delta so a delta costs a marshal, not a map tree.
+		chunk := streamChunk{ID: id, Object: "chat.completion.chunk", Model: model, Choices: make([]streamChoice, 1)}
 		emitText := func(part string) error {
 			if part == "" {
 				return nil
@@ -2518,16 +2569,16 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if err := r.Context().Err(); err != nil {
 				return err
 			}
-			delta := map[string]any{"content": part}
+			chunk.Created = time.Now().Unix()
+			chunk.Choices[0].Delta.Content = &part
+			chunk.Choices[0].Delta.ReasoningContent = nil
 			if first {
-				delta["role"] = "assistant"
+				chunk.Choices[0].Delta.Role = "assistant"
 				first = false
+			} else {
+				chunk.Choices[0].Delta.Role = ""
 			}
-			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
-			if err := sw.data(mustJSON(chunk)); err != nil {
-				return err
-			}
-			return nil
+			return sw.dataJSON(&chunk)
 		}
 		reasoningFilter := newPublicReasoningStreamFilter()
 		emitReasoning := func(part string) error {
@@ -2537,13 +2588,16 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if err := r.Context().Err(); err != nil {
 				return err
 			}
-			delta := map[string]any{"reasoning_content": part}
+			chunk.Created = time.Now().Unix()
+			chunk.Choices[0].Delta.Content = nil
+			chunk.Choices[0].Delta.ReasoningContent = &part
 			if first {
-				delta["role"] = "assistant"
+				chunk.Choices[0].Delta.Role = "assistant"
 				first = false
+			} else {
+				chunk.Choices[0].Delta.Role = ""
 			}
-			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
-			return sw.data(mustJSON(chunk))
+			return sw.dataJSON(&chunk)
 		}
 		// Tool calls are recognised while the answer streams instead of by a
 		// blocking pre-flight router round. The detector releases prose as soon
@@ -2602,7 +2656,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+				ctx2, cancel2 := s.failoverContext(ctx)
 				resetStreamState()
 				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, consume)
 				cancel2()
@@ -2645,7 +2699,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+				ctx2, cancel2 := s.failoverContext(ctx)
 				defer cancel2()
 				resetStreamState()
 				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, consume)
@@ -2847,7 +2901,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if IsFailoverRetriable(routeErr) {
 				next, nerr := s.nextHealthyAccount(acc.ID)
 				if nerr == nil {
-					ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+					ctx2, cancel2 := s.failoverContext(ctx)
 					defer cancel2()
 					if res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableCodeInterpreter: true}); err2 == nil {
 						routeRes, routeErr = res2, nil
@@ -2992,7 +3046,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+				ctx2, cancel2 := s.failoverContext(ctx)
 				res2, err2 := s.chatWithAccountReasoning(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onDelta, onReasoning)
 				cancel2()
 				if err2 == nil {
@@ -3032,7 +3086,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+				ctx2, cancel2 := s.failoverContext(ctx)
 				defer cancel2()
 				if res2, err2 := s.chatWithAccountReasoning(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onDelta, onReasoning); err2 == nil {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
@@ -3118,7 +3172,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		}
 		pt := EstimateTokens(prompt)
 		ct := EstimateTokens(res.Text)
-		log.Printf("[usage] stream id=%s pt=%d ct=%d res.Text=%d", id, pt, ct, len(res.Text))
+		logDebugf("[usage] stream id=%s pt=%d ct=%d res.Text=%d", id, pt, ct, len(res.Text))
 		if err == nil && ct == 0 {
 			_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "upstream returned empty completion; the requested model may be unavailable for this tenant", "code": "upstream_error"}})+"\n\n")
 		}
@@ -3166,7 +3220,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+				ctx2, cancel2 := s.failoverContext(ctx)
 				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq)
 				cancel2()
 				if err2 == nil {
@@ -3205,7 +3259,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
-				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
+				ctx2, cancel2 := s.failoverContext(ctx)
 				defer cancel2()
 				res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq)
 				if err2 == nil {
@@ -3265,7 +3319,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	}
 	if !tempSession && body.User != "" && res.ConversationID != "" {
 		s.userSessions.Put(tenantFromRequest(r), body.User, res.ConversationID, res.SessionID, acc.ID)
-		log.Printf("[user-session] put user=%s conversation=%s session=%s", body.User, res.ConversationID, res.SessionID)
+		logDebugf("[user-session] put user=%s conversation=%s session=%s", body.User, res.ConversationID, res.SessionID)
 	}
 	if res.ConversationID != "" {
 		s.bindConversation(acc, &body, r, res, prompt, startedAt)
@@ -3367,7 +3421,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	}
 	res.Text = sanitizePublicAssistantTextForModel(res.Text, body.Model)
 	res.Reasoning = sanitizePublicReasoningText(res.Reasoning)
-	log.Printf("[debug] res.Text bytes=%d content=%q", len(res.Text), res.Text)
+	logDebugf("[debug] res.Text bytes=%d content=%q", len(res.Text), res.Text)
 	created := time.Now().Unix()
 
 	if body.Stream {

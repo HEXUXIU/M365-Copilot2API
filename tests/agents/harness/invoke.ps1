@@ -183,9 +183,7 @@ $env:CODEX_HOME = $codexHome
         # The restored 2.1.88 CLI honours the standard Anthropic env vars, so the
         # gateway's /v1/messages endpoint is reachable without patching.
         $env:ANTHROPIC_BASE_URL = $base
-        $env:CLAUDE_CODE_API_BASE_URL = $base
         $env:ANTHROPIC_API_KEY = $key
-        $env:CLAUDE_CODE_API_KEY = $key
         $env:ANTHROPIC_MODEL = $model
         $env:CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
 

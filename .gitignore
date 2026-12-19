@@ -5,6 +5,8 @@
 accounts.json
 accounts.csv
 accounts.*.csv
+accounts_*.csv
+accounts-*.csv
 *.token
 *.tokens
 *.har

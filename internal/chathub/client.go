@@ -553,10 +553,42 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	payloadSentAt := time.Now()
 	ts := Timestamps{RequestSent: payloadSentAt.UTC().Format(time.RFC3339Nano)}
 	if err := wsWrite(websocket.TextMessage, []byte(payload)); err != nil {
-		if errors.Is(err, context.Canceled) {
-			return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
+		// The only safe retry point: a pooled connection that turns out to be
+		// dead before the payload was delivered has sent nothing upstream, so
+		// one retry on a brand new connection cannot duplicate the answer.
+		if !reused || c.Pool == nil {
+			if errors.Is(err, context.Canceled) {
+				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
+			}
+			return Result{}, &DialError{Status: 0, Kind: classifyTransportError(err), cause: fmt.Errorf("chat send: %w", err)}
 		}
-		return Result{}, &DialError{Status: 0, Kind: classifyTransportError(err), cause: fmt.Errorf("chat send: %w", err)}
+		log.Printf("chathub pooled connection payload write failed, retrying once on a fresh connection: %v", err)
+		conn.Close()
+		fresh, freshErr := c.Pool.DialFresh(ctx, wsURL)
+		if freshErr != nil {
+			if errors.Is(freshErr, context.Canceled) {
+				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: freshErr}
+			}
+			return Result{}, wrapDialError(freshErr, 0, 0)
+		}
+		conn = fresh
+		_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
+		_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		if herr := wsWrite(websocket.TextMessage, []byte(`{"protocol":"json","version":1}`+rs)); herr != nil {
+			return Result{}, &DialError{Status: 0, Kind: "WS_HANDSHAKE", cause: fmt.Errorf("handshake send: %w", herr)}
+		}
+		if _, _, herr := conn.ReadMessage(); herr != nil {
+			return Result{}, &DialError{Status: 0, Kind: "WS_HANDSHAKE", cause: fmt.Errorf("handshake recv: %w", herr)}
+		}
+		_ = wsWrite(websocket.TextMessage, []byte(`{"type":6}`+rs))
+		payloadSentAt = time.Now()
+		ts = Timestamps{RequestSent: payloadSentAt.UTC().Format(time.RFC3339Nano)}
+		if retryErr := wsWrite(websocket.TextMessage, []byte(payload)); retryErr != nil {
+			if errors.Is(retryErr, context.Canceled) {
+				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: retryErr}
+			}
+			return Result{}, &DialError{Status: 0, Kind: classifyTransportError(retryErr), cause: fmt.Errorf("chat send: %w", retryErr)}
+		}
 	}
 	phase = PhasePayloadSent
 	var firstTokenTimer *time.Timer

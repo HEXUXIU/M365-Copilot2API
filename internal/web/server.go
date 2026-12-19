@@ -2748,6 +2748,22 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if len(calls) == 0 && rejected == 0 {
+			if failed, ok := detector.(interface{ ParseFailed() bool }); ok && failed.ParseFailed() {
+				// The model did emit a tool call, it just could not be parsed or
+				// validated. Returning an empty answer here would look like a
+				// successful turn to the client.
+				msg := "upstream emitted a tool call that could not be parsed"
+				log.Printf("[tool-validation] id=%s stage=stream-parse failed raw=%q", requestID, compactToolResult(detector.Raw(), 400))
+				if !sw.isCommitted() {
+					writeOpenAIError(w, http.StatusBadGateway, "invalid_tool_call", msg)
+					return
+				}
+				_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": msg, "code": "invalid_tool_call"}})+"\n\n")
+				_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
+				return
+			}
+		}
 		if len(calls) > 0 {
 			log.Printf("[req-trace] id=%s stage=tool_calls_detected count=%d names=%v", requestID, len(calls), func() []string {
 				var n []string

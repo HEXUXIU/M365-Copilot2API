@@ -58,6 +58,9 @@ type routerStreamToolDetector struct {
 	tools   []map[string]any
 	choice  any
 	enabled bool
+	// required mirrors tool_choice=required: nothing may be forwarded before a
+	// tool call is confirmed.
+	required bool
 
 	pending string
 	base    int
@@ -69,6 +72,7 @@ type routerStreamToolDetector struct {
 	holdAll   bool
 	calls     []detectedToolCall
 	raw       string
+	region    string
 }
 
 func newRouterStreamToolDetector(tools []map[string]any, choice any) *routerStreamToolDetector {
@@ -77,6 +81,7 @@ func newRouterStreamToolDetector(tools []map[string]any, choice any) *routerStre
 		return d
 	}
 	d.enabled = true
+	d.required = normalizedToolChoiceMode(choice) == "required"
 	return d
 }
 
@@ -107,9 +112,9 @@ func (d *routerStreamToolDetector) Push(fragment string) string {
 		switch routerRegionState(d.pending) {
 		case routerRegionYes:
 			d.decided = true
-			return out.String()
+			return d.emit(out.String())
 		case routerRegionMaybe:
-			return out.String()
+			return d.emit(out.String())
 		}
 		// The held start turned out to be ordinary text after all.
 		out.WriteString(d.pending[:1])
@@ -118,7 +123,16 @@ func (d *routerStreamToolDetector) Push(fragment string) string {
 		d.holdAbs = -1
 		d.scanAbs = d.base
 	}
-	return out.String()
+	return d.emit(out.String())
+}
+
+// emit drops everything the detector would forward while tool_choice=required
+// is still unconfirmed.
+func (d *routerStreamToolDetector) emit(text string) string {
+	if d.required {
+		return ""
+	}
+	return text
 }
 
 // candidate returns the offset in pending of the earliest position that is or
@@ -238,12 +252,23 @@ func (d *routerStreamToolDetector) Calls() []detectedToolCall {
 		return nil
 	}
 	region := d.pending[d.holdAbs-d.base:]
+	d.region = region
+	d.raw = region
 	d.calls, _ = parseModelToolDecision(region, d.tools, d.choice)
 	if len(d.calls) > 0 {
 		d.holdAll = true
-		d.raw = region
 	}
 	return d.calls
+}
+
+// ParseFailed reports that the model did express a tool-call intent with the
+// CALL_TOOL marker but the held region could not be turned into a valid call,
+// so the turn must fail loudly instead of ending as an empty answer.
+func (d *routerStreamToolDetector) ParseFailed() bool {
+	if !d.enabled || len(d.calls) > 0 {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(d.region)), "call_tool:")
 }
 
 func (d *routerStreamToolDetector) Raw() string {
@@ -257,7 +282,7 @@ func (d *routerStreamToolDetector) Flush() string {
 		return ""
 	}
 	d.Calls()
-	if d.holdAll {
+	if d.holdAll || d.required {
 		d.pending = ""
 		return ""
 	}

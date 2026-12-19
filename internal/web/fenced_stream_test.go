@@ -171,6 +171,57 @@ func TestStreamToolDetectorIgnoresMalformedCommandJSON(t *testing.T) {
 	}
 }
 
+func TestStreamToolDetectorIgnoresJSONInsideUntaggedFence(t *testing.T) {
+	want := "Example:\n```\n{\"command\":\"ls\"}\n```\n"
+	d := newStreamToolDetector(streamDetectorTools(), "auto")
+	got := feedStreamDetector(t, d, []string{"Example:\n```\n", "{\"command\":\"ls\"}\n", "```\n"})
+
+	if len(d.Calls()) != 0 {
+		t.Fatalf("an object inside an untagged fence must not become a call: %+v", d.Calls())
+	}
+	if got != want {
+		t.Fatalf("untagged fence body was not released in order:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestStreamToolDetectorRecognisesJSONWithoutTrailingNewline(t *testing.T) {
+	d := newStreamToolDetector(streamDetectorTools(), "auto")
+	got := feedStreamDetector(t, d, []string{"Running:\n", "{\"command\":\"echo hi\"}"})
+
+	calls := d.Calls()
+	if len(calls) != 1 || calls[0].Name != "bash" {
+		t.Fatalf("a call at the end of the stream was missed: %+v", calls)
+	}
+	if strings.Contains(got, "echo hi") {
+		t.Fatalf("tool call leaked into the prose stream: %q", got)
+	}
+}
+
+func TestStreamToolDetectorRequiredHoldsProseUntilCall(t *testing.T) {
+	d := newStreamToolDetector(streamDetectorTools(), "required")
+	var out strings.Builder
+	for _, f := range []string{"Just prose, ", "no tool call here."} {
+		out.WriteString(d.Push(f))
+	}
+	out.WriteString(d.Flush())
+
+	if out.String() != "" {
+		t.Fatalf("tool_choice=required must not forward prose before a call is confirmed: %q", out.String())
+	}
+	if len(d.Calls()) != 0 {
+		t.Fatalf("prose produced calls: %+v", d.Calls())
+	}
+}
+
+func TestStreamToolDetectorRequiredStillDetectsCall(t *testing.T) {
+	d := newStreamToolDetector(streamDetectorTools(), "required")
+	feedStreamDetector(t, d, []string{"```bash\n", "{\"command\":\"echo hi\"}\n", "```"})
+
+	if calls := d.Calls(); len(calls) != 1 || calls[0].Name != "bash" {
+		t.Fatalf("tool_choice=required must still detect a call: %+v", calls)
+	}
+}
+
 func TestStreamToolChoiceRequiredWithoutCallsIsAnError(t *testing.T) {
 	if err := streamToolChoiceViolation("required", nil); err == nil {
 		t.Fatal("tool_choice=required without a call must report an error")

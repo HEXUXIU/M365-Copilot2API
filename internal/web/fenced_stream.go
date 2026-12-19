@@ -30,6 +30,11 @@ type streamToolDetector struct {
 	allowed map[string]bool
 	shell   string
 	enabled bool
+	// required mirrors tool_choice=required: nothing may be forwarded before a
+	// tool call is confirmed, so a turn that produces none can still be
+	// reported as an error before the first byte.
+	required  bool
+	finalized bool
 
 	pending string
 	pos     int
@@ -56,6 +61,7 @@ func newStreamToolDetector(tools []map[string]any, choice any) *streamToolDetect
 		return d
 	}
 	d.enabled = true
+	d.required = normalizedToolChoiceMode(choice) == "required"
 	d.allowed = allowedToolNames(tools)
 	d.shell = declaredShell(d.allowed)
 	return d
@@ -81,6 +87,16 @@ func (d *streamToolDetector) Flush() string {
 		d.pending = ""
 		return ""
 	}
+	d.finalizePending()
+	if d.holdAll || d.required {
+		d.pending = ""
+		d.pos = 0
+		d.inFence = false
+		d.fenceHold = false
+		d.fenceOpen = 0
+		d.fenceBody = 0
+		return ""
+	}
 	out := d.pending
 	d.pending = ""
 	d.pos = 0
@@ -91,9 +107,41 @@ func (d *streamToolDetector) Flush() string {
 	return out
 }
 
+// finalizePending makes a last decision about a bare-JSON candidate that the
+// stream never terminated with a newline, so a call at the very end of the turn
+// is recognised instead of being released as prose.
+func (d *streamToolDetector) finalizePending() {
+	if d.finalized || !d.enabled || d.holdAll || d.inFence || d.shell == "" {
+		return
+	}
+	d.finalized = true
+	from := d.clamp(d.pos)
+	region := d.pending[from:]
+	if i := strings.Index(region, "```"); i >= 0 {
+		region = region[:i]
+	}
+	for i := 0; i < len(region); i++ {
+		if region[i] != '{' {
+			continue
+		}
+		at := from + i
+		line := d.pending[at:]
+		if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+			line = line[:nl]
+		}
+		if call, ok := d.jsonCandidate(line, at); ok {
+			d.jsonCalls = append(d.jsonCalls, call)
+			d.raw = append(d.raw, line)
+			d.holdAll = true
+			return
+		}
+	}
+}
+
 // Calls returns the tool calls recognised so far. Fenced calls win over the
 // bare-JSON fallback, mirroring fencedToolCalls.
 func (d *streamToolDetector) Calls() []detectedToolCall {
+	d.finalizePending()
 	if len(d.fenceCalls) > 0 {
 		return d.fenceCalls
 	}
@@ -225,6 +273,11 @@ func (d *streamToolDetector) openFence(at int) (tag string, body int, decision i
 		if tagEnd == len(d.pending) {
 			return "", 0, streamFenceWait
 		}
+		if d.pending[tagEnd] == '\n' {
+			// An untagged fence still hides bare JSON from the fallback scan,
+			// exactly like insideFence does on the non-streaming path.
+			return "", tagEnd + 1, streamFenceOpen
+		}
 		return "", 0, streamFenceSkip
 	}
 	if tagEnd == len(d.pending) {
@@ -312,6 +365,9 @@ func (d *streamToolDetector) tailHold(from int) int {
 }
 
 func (d *streamToolDetector) release(hold int) string {
+	if d.required && len(d.fenceCalls) == 0 && len(d.jsonCalls) == 0 {
+		return ""
+	}
 	if hold > len(d.pending) {
 		hold = len(d.pending)
 	}

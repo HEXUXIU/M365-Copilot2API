@@ -125,6 +125,55 @@ func TestRouterStreamDetectorRequiredWithoutCallsIsAnError(t *testing.T) {
 	}
 }
 
+func TestRouterStreamDetectorReportsParseFailure(t *testing.T) {
+	d := newRouterStreamToolDetector(routerStreamTools(), "auto")
+	got := feedRouterDetector(t, d, []string{"CALL_TOOL: get_weather(", `{"city":2})`})
+
+	if len(d.Calls()) != 0 {
+		t.Fatalf("an invalid call must not be accepted: %+v", d.Calls())
+	}
+	if !d.ParseFailed() {
+		t.Fatal("a CALL_TOOL region that failed to parse must be reported, not answered as an empty turn")
+	}
+	if got != "" {
+		t.Fatalf("a failed tool call must not leak into prose: %q", got)
+	}
+}
+
+func TestRouterStreamDetectorPlainProseIsNotAParseFailure(t *testing.T) {
+	d := newRouterStreamToolDetector(routerStreamTools(), "auto")
+	feedRouterDetector(t, d, []string{"It is sunny in Paris today."})
+
+	if d.ParseFailed() {
+		t.Fatal("plain prose must not be reported as a failed tool call")
+	}
+}
+
+func TestRouterStreamDetectorRequiredHoldsProseUntilCall(t *testing.T) {
+	d := newRouterStreamToolDetector(routerStreamTools(), "required")
+	var out strings.Builder
+	for _, f := range []string{"I will ", "just answer in prose."} {
+		out.WriteString(d.Push(f))
+	}
+	out.WriteString(d.Flush())
+
+	if out.String() != "" {
+		t.Fatalf("tool_choice=required must not forward prose before a call is confirmed: %q", out.String())
+	}
+	if len(d.Calls()) != 0 {
+		t.Fatalf("prose produced calls: %+v", d.Calls())
+	}
+}
+
+func TestRouterStreamDetectorRequiredStillDetectsCall(t *testing.T) {
+	d := newRouterStreamToolDetector(routerStreamTools(), "required")
+	feedRouterDetector(t, d, []string{"CALL_TOOL: get_weather(", `{"city":"Paris"})`})
+
+	if calls := d.Calls(); len(calls) != 1 || calls[0].Name != "get_weather" {
+		t.Fatalf("tool_choice=required must still detect a call: %+v", calls)
+	}
+}
+
 func TestRouterStreamDetectorIgnoresToolChoiceNone(t *testing.T) {
 	d := newRouterStreamToolDetector(routerStreamTools(), "none")
 	want := `CALL_TOOL: get_weather({"city":"Paris"})`

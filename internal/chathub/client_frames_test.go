@@ -2,6 +2,7 @@ package chathub
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -46,17 +47,77 @@ func TestChatFrameSplittingAndResultFields(t *testing.T) {
 			t.Fatalf("event %d = %q, want %q", i, res.Events[i], want)
 		}
 	}
-	if len(res.Normalized) != 4 {
-		t.Fatalf("got %d normalized events, want 4", len(res.Normalized))
+	if len(res.NormalizedEvents()) != 4 {
+		t.Fatalf("got %d normalized events, want 4", len(res.NormalizedEvents()))
 	}
 	wantKinds := []string{"update", "ping", "update", "complete"}
 	for i, want := range wantKinds {
-		if res.Normalized[i].Kind != want {
-			t.Fatalf("normalized %d kind = %q, want %q", i, res.Normalized[i].Kind, want)
+		if res.NormalizedEvents()[i].Kind != want {
+			t.Fatalf("normalized %d kind = %q, want %q", i, res.NormalizedEvents()[i].Kind, want)
 		}
 	}
-	if len(res.Images) != 1 || res.Images[0] != "https://cdn.example.com/image/1.png" {
-		t.Fatalf("images = %v", res.Images)
+	if got := res.ImageURLs(); len(got) != 1 || got[0] != "https://cdn.example.com/image/1.png" {
+		t.Fatalf("images = %v", got)
+	}
+}
+
+func TestResultDerivedViewsAreLazyAndCached(t *testing.T) {
+	srv := newWSTestServer(t, func(conn *websocket.Conn, dial int) {
+		serveAny(conn, nil, replyMixed)
+	})
+	c := newTestClient(t, srv)
+
+	res, err := c.Chat(context.Background(), testAccount, Request{Text: "hello"})
+	if err != nil {
+		t.Fatalf("Chat: %v", err)
+	}
+	if res.derived.normDone || res.derived.imgDone {
+		t.Fatal("derived views must not be computed unless requested")
+	}
+
+	normalized := res.NormalizedEvents()
+	images := res.ImageURLs()
+	if !res.derived.normDone || !res.derived.imgDone {
+		t.Fatal("derived views must be computed once requested")
+	}
+	wantNormalized := NormalizeEvents(res.Events)
+	if len(normalized) != len(wantNormalized) {
+		t.Fatalf("normalized len = %d, want %d", len(normalized), len(wantNormalized))
+	}
+	for i := range normalized {
+		if normalized[i].Kind != wantNormalized[i].Kind || string(normalized[i].Raw) != string(wantNormalized[i].Raw) {
+			t.Fatalf("normalized %d = %+v, want %+v", i, normalized[i], wantNormalized[i])
+		}
+	}
+	wantImages := imageURLs(res.Events)
+	if len(images) != len(wantImages) {
+		t.Fatalf("images = %v, want %v", images, wantImages)
+	}
+	for i := range images {
+		if images[i] != wantImages[i] {
+			t.Fatalf("image %d = %q, want %q", i, images[i], wantImages[i])
+		}
+	}
+
+	var wg sync.WaitGroup
+	got := make([][]Event, 16)
+	gotImages := make([][]string, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			got[i] = res.NormalizedEvents()
+			gotImages[i] = res.ImageURLs()
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < 16; i++ {
+		if &got[i][0] != &normalized[0] {
+			t.Fatal("concurrent NormalizedEvents recomputed the result")
+		}
+		if &gotImages[i][0] != &images[0] {
+			t.Fatal("concurrent ImageURLs recomputed the result")
+		}
 	}
 }
 

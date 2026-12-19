@@ -344,8 +344,6 @@ type Result struct {
 	SuggestedResponses        []SuggestedResponse
 	RawResult                 string
 	Events                    []json.RawMessage
-	Normalized                []Event
-	Images                    []string
 	Offense                   string
 	Scores                    []Score
 	ConversationTransferToken string
@@ -354,6 +352,49 @@ type Result struct {
 	StorageMessageID          string
 	References                map[string]Reference
 	Timestamps                Timestamps
+
+	// derived holds the event-derived views, which are only needed by a few
+	// endpoints. It is shared by every copy of the Result.
+	derived *derivedEvents
+}
+
+type derivedEvents struct {
+	mu         sync.Mutex
+	normalized []Event
+	normDone   bool
+	images     []string
+	imgDone    bool
+}
+
+// NormalizedEvents returns the semantic view of Events, computed on first use.
+// Callers that never read it skip a full unmarshal of every frame.
+func (r *Result) NormalizedEvents() []Event {
+	d := r.derived
+	if d == nil {
+		return NormalizeEvents(r.Events)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.normDone {
+		d.normalized = NormalizeEvents(r.Events)
+		d.normDone = true
+	}
+	return d.normalized
+}
+
+// ImageURLs returns the image URLs found in Events, computed on first use.
+func (r *Result) ImageURLs() []string {
+	d := r.derived
+	if d == nil {
+		return imageURLs(r.Events)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.imgDone {
+		d.images = imageURLs(r.Events)
+		d.imgDone = true
+	}
+	return d.images
 }
 
 type SuggestedResponse struct {
@@ -1173,8 +1214,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					References:                references,
 					RawResult:                 rawResult,
 					Events:                    events,
-					Normalized:                NormalizeEvents(events),
-					Images:                    imageURLs(events),
+					derived:                   &derivedEvents{},
 					Timestamps:                ts,
 				}
 				if c.Pool != nil {

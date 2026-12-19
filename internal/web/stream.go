@@ -122,7 +122,7 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	for i, event := range res.Normalized {
+	for i, event := range res.NormalizedEvents() {
 		payload := map[string]any{
 			"index":          i,
 			"type":           "chathub.event",

@@ -1916,7 +1916,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 		"suggestedResponses":        res.SuggestedResponses,
 		"result":                    res.RawResult,
 		"events":                    res.Events,
-		"images":                    res.Images,
+		"images":                    res.ImageURLs(),
 		"account":                   map[string]any{"id": acc.ID, "email": acc.Email},
 		"offense":                   res.Offense,
 		"scores":                    res.Scores,
@@ -3484,9 +3484,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		res.Text = normalizeJSONText(res.Text)
 	}
 	content := any(res.Text)
-	if len(res.Images) > 0 {
+	if imageURLs := res.ImageURLs(); len(imageURLs) > 0 {
 		parts := []any{map[string]any{"type": "text", "text": res.Text}}
-		for _, u := range res.Images {
+		for _, u := range imageURLs {
 			du, _ := downloadImageAsDataURIWithToken(u, acc.AccessToken)
 			parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": du}})
 		}

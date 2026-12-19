@@ -2460,8 +2460,12 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 		if planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
 			// This answer turn now doubles as the tool routing round, so it
-			// keeps the router's code-interpreter opt-out.
+			// keeps the router's code-interpreter opt-out and has to carry the
+			// tool definitions itself: upstream only receives req.Tools in
+			// native mode.
 			answerReq.DisableCodeInterpreter = true
+			answerReq.Text = modelToolStreamPrompt(answerReq.Text, toolMaps, body.ToolChoice)
+			log.Printf("[tool-router] id=%s stage=stream_prompt tools=%d choice=%s", requestID, len(toolMaps), normalizedToolChoiceMode(body.ToolChoice))
 		}
 		answerPrompt = answerReq.Text
 		log.Printf("[req-trace] id=%s stage=answer_start prompt_len=%d native_tools=%d mcp=%s", requestID, len(answerPrompt), len(answerReq.Tools), mcpServerURL)
@@ -2539,7 +2543,14 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		// blocking pre-flight router round. The detector releases prose as soon
 		// as it is safe and holds everything from a tool fence onwards.
 		detectTools := normalizedToolChoiceMode(body.ToolChoice) != "none"
-		detector := newStreamToolDetector(toolMaps, body.ToolChoice)
+		routerStreamTools := planningMode == "router" && len(toolMaps) > 0 && detectTools
+		newDetector := func() streamToolScanner {
+			if routerStreamTools {
+				return newRouterStreamToolDetector(toolMaps, body.ToolChoice)
+			}
+			return newStreamToolDetector(toolMaps, body.ToolChoice)
+		}
+		detector := newDetector()
 		consume := func(ev chathub.StreamEvent) error {
 			if ev.Kind == "reasoning" {
 				return emitReasoning(reasoningFilter.Push(ev.Text))
@@ -2561,7 +2572,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			streamedTools = nil
 			identityFilter = newPublicIdentityStreamFilter(model)
 			reasoningFilter = newPublicReasoningStreamFilter()
-			detector = newStreamToolDetector(toolMaps, body.ToolChoice)
+			detector = newDetector()
 			first = true
 		}
 		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, consume)

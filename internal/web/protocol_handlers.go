@@ -13,10 +13,46 @@ import (
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 )
+
+// responseSweepInterval throttles the full-table sweep of responseMessages so a
+// busy gateway does not walk every tenant bucket on every request.
+const responseSweepInterval = 5 * time.Minute
+
+var (
+	responseSweepMu   sync.Mutex
+	lastResponseSweep time.Time
+)
+
+// sweepResponseBuckets drops entries older than an hour everywhere and deletes
+// the tenant+session keys that became empty, so the outer map cannot grow
+// without bound. Buckets that still hold a live entry are left untouched.
+func (s *Server) sweepResponseBuckets(now time.Time) {
+	responseSweepMu.Lock()
+	if now.Sub(lastResponseSweep) < responseSweepInterval {
+		responseSweepMu.Unlock()
+		return
+	}
+	lastResponseSweep = now
+	responseSweepMu.Unlock()
+
+	s.responseMu.Lock()
+	defer s.responseMu.Unlock()
+	for ns, bucket := range s.responseMessages {
+		for k, h := range bucket {
+			if now.Sub(h.At) > time.Hour {
+				delete(bucket, k)
+			}
+		}
+		if len(bucket) == 0 {
+			delete(s.responseMessages, ns)
+		}
+	}
+}
 
 // responseNamespace builds the dual isolation key tenant\x00session so a
 // tenant can never read another tenant's response, and even within the same
@@ -350,6 +386,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := responseSessionID(r)
 	nsKey := responseNamespace(tenant, sessionID)
+	s.sweepResponseBuckets(time.Now())
 	if body.PreviousResponseID != "" {
 		toolIDs := extractResponsesToolOutputIDs(body.Input)
 		s.responseMu.Lock()

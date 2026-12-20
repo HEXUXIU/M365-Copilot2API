@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,49 +17,132 @@ type ToolProvider interface {
 	CallTool(ctx context.Context, name string, arguments map[string]any) (CallResult, error)
 }
 
-// GlobalToolRegistry holds the globally registered tools that are available
-// to all MCP sessions, not just the session that created them.
-var GlobalToolRegistry = &toolRegistry{tools: []Tool{}}
+// GlobalToolRegistry holds the registered tools, bucketed per tenant so a tool
+// declared by one tenant is never visible to another one.
+var GlobalToolRegistry = &toolRegistry{buckets: map[string]*toolBucket{}}
+
+// toolBucketTTL drops a tenant's tools once it stopped declaring them, so the
+// registry neither leaks across tenants nor grows without bound.
+var toolBucketTTL = time.Hour
+
+const maxToolsPerTenant = 512
+
+type toolBucket struct {
+	tools   []Tool
+	updated time.Time
+}
 
 type toolRegistry struct {
-	mu    sync.RWMutex
-	tools []Tool
+	mu      sync.RWMutex
+	buckets map[string]*toolBucket
 }
 
-// RegisterTools adds tools to the global registry.
-func (r *toolRegistry) RegisterTools(tools []Tool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.tools = append([]Tool(nil), tools...)
-}
-
-// MergeTools adds tools that are not already in the registry by name.
-func (r *toolRegistry) MergeTools(tools []Tool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	existing := make(map[string]bool, len(r.tools))
-	for _, t := range r.tools {
-		existing[t.Name] = true
-	}
-	for _, t := range tools {
-		if !existing[t.Name] {
-			r.tools = append(r.tools, t)
+func (r *toolRegistry) sweepLocked(now time.Time) {
+	for tenant, b := range r.buckets {
+		if now.Sub(b.updated) > toolBucketTTL {
+			delete(r.buckets, tenant)
 		}
 	}
 }
 
-// ListTools returns the currently registered tools.
-func (r *toolRegistry) ListTools() []Tool {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return append([]Tool(nil), r.tools...)
+func (r *toolRegistry) merge(tenant string, tools []Tool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	r.sweepLocked(now)
+	b := r.buckets[tenant]
+	if b == nil {
+		b = &toolBucket{}
+		r.buckets[tenant] = b
+	}
+	existing := make(map[string]bool, len(b.tools))
+	for _, t := range b.tools {
+		existing[t.Name] = true
+	}
+	for _, t := range tools {
+		if !existing[t.Name] {
+			b.tools = append(b.tools, t)
+			existing[t.Name] = true
+		}
+	}
+	if len(b.tools) > maxToolsPerTenant {
+		b.tools = append([]Tool(nil), b.tools[len(b.tools)-maxToolsPerTenant:]...)
+	}
+	b.updated = now
 }
 
-// ClearTools clears all tools from the global registry.
+func (r *toolRegistry) list(tenant string) []Tool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sweepLocked(time.Now())
+	b := r.buckets[tenant]
+	if b == nil {
+		return nil
+	}
+	return append([]Tool(nil), b.tools...)
+}
+
+// RegisterTools replaces the unscoped tools.
+func (r *toolRegistry) RegisterTools(tools []Tool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.buckets[""] = &toolBucket{tools: append([]Tool(nil), tools...), updated: time.Now()}
+}
+
+// MergeTools adds tools that are not already in the unscoped bucket by name.
+func (r *toolRegistry) MergeTools(tools []Tool) { r.merge("", tools) }
+
+// MergeToolsForTenant adds tools to a single tenant's bucket.
+func (r *toolRegistry) MergeToolsForTenant(tenant string, tools []Tool) {
+	r.merge(tenant, tools)
+}
+
+// ListTools returns the unscoped tools.
+func (r *toolRegistry) ListTools() []Tool { return r.list("") }
+
+// ListToolsForTenant returns only the tools declared by that tenant.
+func (r *toolRegistry) ListToolsForTenant(tenant string) []Tool { return r.list(tenant) }
+
+// resolveTools returns the tenant's own tools, falling back to the unscoped
+// bucket while registration is not yet tenant-aware on the caller side.
+func (r *toolRegistry) resolveTools(tenant string) []Tool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sweepLocked(time.Now())
+	if b, ok := r.buckets[tenant]; ok {
+		return append([]Tool(nil), b.tools...)
+	}
+	if b, ok := r.buckets[""]; ok {
+		return append([]Tool(nil), b.tools...)
+	}
+	return nil
+}
+
+// ClearTools clears every bucket.
 func (r *toolRegistry) ClearTools() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.tools = []Tool{}
+	r.buckets = map[string]*toolBucket{}
+}
+
+// ClearToolsForTenant clears a single tenant's bucket.
+func (r *toolRegistry) ClearToolsForTenant(tenant string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.buckets, tenant)
+}
+
+// TenantResolver is injected by the web package to map a request to its tenant.
+// When nil, the ?tenant= query parameter is used.
+var TenantResolver func(r *http.Request) string
+
+func tenantFromRequest(r *http.Request) string {
+	if TenantResolver != nil {
+		if t := strings.TrimSpace(TenantResolver(r)); t != "" {
+			return t
+		}
+	}
+	return strings.TrimSpace(r.URL.Query().Get("tenant"))
 }
 
 // GlobalRegistry is a global registry of MCP sessions, keyed by session ID.
@@ -76,7 +160,7 @@ func HandleToolsList(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	tools := GlobalToolRegistry.ListTools()
+	tools := GlobalToolRegistry.resolveTools(tenantFromRequest(r))
 	if tools == nil {
 		tools = []Tool{}
 	}
@@ -91,6 +175,7 @@ type sessionRegistry struct {
 
 type session struct {
 	id         string
+	tenant     string
 	providerMu sync.RWMutex
 	provider   ToolProvider
 	created    time.Time
@@ -100,11 +185,18 @@ type session struct {
 
 // RegisterSession creates a new MCP session with the given tool provider and returns the session ID.
 func (r *sessionRegistry) RegisterSession(provider ToolProvider) string {
+	return r.RegisterSessionForTenant("", provider)
+}
+
+// RegisterSessionForTenant creates a session bound to a tenant so tools/list
+// only exposes that tenant's tools.
+func (r *sessionRegistry) RegisterSessionForTenant(tenant string, provider ToolProvider) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	id := fmt.Sprintf("mcp-%d", time.Now().UnixNano())
 	r.sessions[id] = &session{
 		id:       id,
+		tenant:   tenant,
 		provider: provider,
 		created:  time.Now(),
 		msgCh:    make(chan json.RawMessage, 64),
@@ -142,7 +234,7 @@ func HandleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	// Create a new session
-	sessionID := GlobalRegistry.RegisterSession(nil)
+	sessionID := GlobalRegistry.RegisterSessionForTenant(tenantFromRequest(r), nil)
 	sess := GlobalRegistry.getSession(sessionID)
 	defer GlobalRegistry.UnregisterSession(sessionID)
 
@@ -270,7 +362,7 @@ func handleRPC(ctx context.Context, sess *session, req *jsonRPCRequest) *jsonRPC
 			}
 		}
 		if len(tools) == 0 {
-			tools = GlobalToolRegistry.ListTools()
+			tools = GlobalToolRegistry.resolveTools(sess.tenant)
 		}
 		if tools == nil {
 			tools = []Tool{}

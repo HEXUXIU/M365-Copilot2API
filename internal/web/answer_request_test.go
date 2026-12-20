@@ -21,7 +21,7 @@ func answerRequestTestBody() oaiReq {
 }
 
 func TestBuildAnswerRequestRouterOmitsNativePlugins(t *testing.T) {
-	req := buildAnswerRequest("[user]\nhello", "magic", answerRequestTestBody(), agentLedger{}, "router", "", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
+	req := buildAnswerRequest("[user]\nhello", "magic", answerRequestTestBody(), agentLedger{}, "router", "", "tenant-a", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
 	if len(req.Tools) != 0 || req.ToolChoice != nil {
 		t.Fatalf("router answer leaked native tools: tools=%d choice=%#v", len(req.Tools), req.ToolChoice)
 	}
@@ -31,7 +31,7 @@ func TestBuildAnswerRequestRouterOmitsNativePlugins(t *testing.T) {
 }
 
 func TestBuildAnswerRequestNativeForwardsTools(t *testing.T) {
-	req := buildAnswerRequest("[user]\nhello", "magic", answerRequestTestBody(), agentLedger{}, "native", "", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
+	req := buildAnswerRequest("[user]\nhello", "magic", answerRequestTestBody(), agentLedger{}, "native", "", "tenant-a", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
 	if len(req.Tools) != 1 || req.ToolChoice != "auto" {
 		t.Fatalf("native answer lost tools: tools=%d choice=%#v", len(req.Tools), req.ToolChoice)
 	}
@@ -39,7 +39,7 @@ func TestBuildAnswerRequestNativeForwardsTools(t *testing.T) {
 
 func TestBuildAnswerRequestAddsCompletedEvidence(t *testing.T) {
 	ledger := agentLedger{Completed: []toolEvidence{{ID: "call_1", Name: "read_file", Arguments: `{}`, Result: "ok"}}}
-	req := buildAnswerRequest("[user]\nsummarize", "magic", answerRequestTestBody(), ledger, "router", "", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
+	req := buildAnswerRequest("[user]\nsummarize", "magic", answerRequestTestBody(), ledger, "router", "", "tenant-a", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
 	for _, want := range []string{"EVIDENCE_LEDGER:", "Report only actions supported by completed tool results"} {
 		if !strings.Contains(req.Text, want) {
 			t.Fatalf("answer prompt missing %q: %s", want, req.Text)
@@ -48,7 +48,7 @@ func TestBuildAnswerRequestAddsCompletedEvidence(t *testing.T) {
 }
 
 func TestBuildAnswerRequestMCPForwardsTools(t *testing.T) {
-	req := buildAnswerRequest("[user]\nhello", "magic", answerRequestTestBody(), agentLedger{}, "router", "http://127.0.0.1:4142/v1/mcp/sse", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
+	req := buildAnswerRequest("[user]\nhello", "magic", answerRequestTestBody(), agentLedger{}, "router", "http://127.0.0.1:4142/v1/mcp/sse", "tenant-a", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
 	if len(req.Tools) != 1 || req.ToolChoice != "auto" {
 		t.Fatalf("MCP answer lost tools: tools=%d choice=%#v", len(req.Tools), req.ToolChoice)
 	}

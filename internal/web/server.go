@@ -554,6 +554,7 @@ func (s *Server) RefreshExpiredTokens() {
 
 func (s *Server) Routes() http.Handler {
 	mcp.APIKeyValidator = s.validAPIKey
+	mcp.TenantResolver = resolveMCPTenant
 	m := http.NewServeMux()
 	m.HandleFunc("/api/admin/login", s.adminLogin)
 	m.HandleFunc("/api/admin/logout", s.adminLogout)
@@ -2167,7 +2168,7 @@ func normalizeLegacyTools(body *oaiReq) {
 	}
 }
 
-func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedger, planningMode string, mcpServerURL string, cfg runtimeSettings, flags chathub.FeatureFlags, locale chathubLocale, disableMemory bool) chathub.Request {
+func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedger, planningMode string, mcpServerURL string, tenant string, cfg runtimeSettings, flags chathub.FeatureFlags, locale chathubLocale, disableMemory bool) chathub.Request {
 	if len(ledger.Completed) > 0 || len(ledger.Pending) > 0 {
 		answerPrompt += "\n" + ledger.RouterContext()
 	}
@@ -2202,7 +2203,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 			mcpTools = append(mcpTools, mcp.Tool{Name: f.Name, Description: f.Description, InputSchema: schema})
 		}
 		if len(mcpTools) > 0 {
-			mcp.GlobalToolRegistry.MergeTools(mcpTools)
+			mcp.GlobalToolRegistry.MergeToolsForTenant(tenant, mcpTools)
 		}
 	}
 	req.MCPServerURL = mcpServerURL
@@ -2483,6 +2484,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 		mcpServerURL = fmt.Sprintf("%s://%s/v1/mcp/sse", scheme, r.Host)
 		logDebugf("[mcp] tools=%d mcp_gateway=%s", len(toolMaps), mcpServerURL)
+		// The upstream MCP callback carries no API key, so the tenant has to
+		// travel in the URL as an opaque, unguessable token.
+		if token := issueMCPTenantToken(tenantFromRequest(r)); token != "" {
+			mcpServerURL += "?mcp_token=" + token
+		}
 	}
 	validateCalls := func(stage string, calls []detectedToolCall) ([]detectedToolCall, int) {
 		valid, rejected := validateDetectedToolCalls(calls, toolMaps, body.ToolChoice)
@@ -2509,7 +2515,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		logDebugf("[req-trace] id=%s stage=router_skipped reason=streaming_inline_tool_detection tools=%d", requestID, len(toolMaps))
 	}
 	if body.Stream {
-		answerReq := buildAnswerRequest(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+		answerReq := buildAnswerRequest(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 		answerReq.DisableWebSearch = disableWebSearch
 		answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 		if planningMode == "router" && len(toolMaps) > 0 && normalizedToolChoiceMode(body.ToolChoice) != "none" {
@@ -2977,7 +2983,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return
 		}
 	}
-	answerReq := buildAnswerRequest(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+	answerReq := buildAnswerRequest(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, tenantFromRequest(r), s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 	answerReq.DisableWebSearch = disableWebSearch
 	answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 	answerPrompt = answerReq.Text

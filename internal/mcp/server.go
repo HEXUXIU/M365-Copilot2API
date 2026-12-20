@@ -133,14 +133,14 @@ func (r *toolRegistry) ClearToolsForTenant(tenant string) {
 }
 
 // TenantResolver is injected by the web package to map a request to its tenant.
-// When nil, the ?tenant= query parameter is used.
+// When nil, the ?tenant= query parameter is used. Once a resolver is injected it
+// is authoritative: the query parameter is ignored so a caller cannot point a
+// request at somebody else's tenant.
 var TenantResolver func(r *http.Request) string
 
 func tenantFromRequest(r *http.Request) string {
 	if TenantResolver != nil {
-		if t := strings.TrimSpace(TenantResolver(r)); t != "" {
-			return t
-		}
+		return strings.TrimSpace(TenantResolver(r))
 	}
 	return strings.TrimSpace(r.URL.Query().Get("tenant"))
 }

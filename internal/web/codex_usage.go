@@ -63,7 +63,8 @@ type responsesUsageEstimate struct {
 	Source string
 }
 
-func tokenEstimator(model string) (func(string) int, string) {
+// rawTokenEstimator returns the unmemoized counter for a model.
+func rawTokenEstimator(model string) (func(string) int, string) {
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-") {
 		if enc, err := getGPTTokenizer(); err == nil {
 			return func(text string) int {
@@ -76,6 +77,57 @@ func tokenEstimator(model string) (func(string) int, string) {
 		}
 	}
 	return heuristicTokenCount, usageSourceHeuristic
+}
+
+// tokenEstimator memoizes text->token counts so the budget pass and the usage
+// pass, which walk the same history within one request, encode each string once.
+// Keys carry the estimator source, so tiktoken and heuristic counts never mix.
+func tokenEstimator(model string) (func(string) int, string) {
+	count, source := rawTokenEstimator(model)
+	return memoizedTokenCounter(source, count), source
+}
+
+const (
+	tokenMemoMaxBytes = 8 << 20
+	tokenMemoMaxText  = 1 << 20
+)
+
+type tokenCountMemo struct {
+	mu     sync.Mutex
+	counts map[string]int
+	bytes  int
+}
+
+var tokenMemo = &tokenCountMemo{}
+
+func memoizedTokenCounter(source string, count func(string) int) func(string) int {
+	return func(text string) int {
+		if len(text) > tokenMemoMaxText {
+			return count(text)
+		}
+		key := source + "\x00" + text
+		tokenMemo.mu.Lock()
+		v, ok := tokenMemo.counts[key]
+		tokenMemo.mu.Unlock()
+		if ok {
+			return v
+		}
+		v = count(text)
+		tokenMemo.mu.Lock()
+		if tokenMemo.counts == nil {
+			tokenMemo.counts = make(map[string]int)
+		}
+		if _, dup := tokenMemo.counts[key]; !dup {
+			tokenMemo.counts[key] = v
+			tokenMemo.bytes += len(key) + 8
+			if tokenMemo.bytes > tokenMemoMaxBytes {
+				tokenMemo.counts = make(map[string]int)
+				tokenMemo.bytes = 0
+			}
+		}
+		tokenMemo.mu.Unlock()
+		return v
+	}
 }
 
 func serializedTokenCount(v any, count func(string) int) int {
@@ -92,6 +144,10 @@ func serializedTokenCount(v any, count func(string) int) int {
 // estimateResponsesUsage is a local Codex context estimate, never billing data.
 func estimateResponsesUsage(model string, input []oaiMsg, tools []chathub.Tool, toolChoice any, output string) responsesUsageEstimate {
 	count, source := tokenEstimator(model)
+	return estimateResponsesUsageWith(count, source, input, tools, toolChoice, output)
+}
+
+func estimateResponsesUsageWith(count func(string) int, source string, input []oaiMsg, tools []chathub.Tool, toolChoice any, output string) responsesUsageEstimate {
 	in := requestProtocolTokens + replyPrimingTokens
 	for _, message := range input {
 		in += messageProtocolTokens

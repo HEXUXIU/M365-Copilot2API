@@ -3,6 +3,7 @@ package web
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -26,7 +27,16 @@ type UsageRecord struct {
 	Status       int       `json:"status"`
 }
 
-const maxUsageRecords = 50000
+const (
+	maxUsageRecords = 10000
+
+	// usageLogBackups is how many rotated usage.jsonl.N files are kept.
+	usageLogBackups = 5
+)
+
+// maxUsageLogBytes is the size at which usage.jsonl is rotated. It is a var so
+// tests can exercise rotation without writing megabytes.
+var maxUsageLogBytes int64 = 8 << 20
 
 type usageLog struct {
 	mu      sync.Mutex
@@ -58,20 +68,56 @@ func openUsageLog() *usageLog {
 }
 
 func (s *usageLog) load() {
-	f, err := os.Open(s.Path)
+	var newestFirst [][]UsageRecord
+	need := maxUsageRecords
+	for _, p := range s.logPathsNewestFirst() {
+		if need <= 0 {
+			break
+		}
+		recs := readUsageFile(p)
+		if len(recs) == 0 {
+			continue
+		}
+		if len(recs) > need {
+			recs = recs[len(recs)-need:]
+		}
+		newestFirst = append(newestFirst, recs)
+		need -= len(recs)
+	}
+	for i := len(newestFirst) - 1; i >= 0; i-- {
+		s.records = append(s.records, newestFirst[i]...)
+	}
+	s.trim()
+}
+
+func (s *usageLog) logPathsNewestFirst() []string {
+	paths := []string{s.Path}
+	for i := 1; i <= usageLogBackups; i++ {
+		paths = append(paths, s.rotatedPath(i))
+	}
+	return paths
+}
+
+func (s *usageLog) rotatedPath(i int) string {
+	return fmt.Sprintf("%s.%d", s.Path, i)
+}
+
+func readUsageFile(path string) []UsageRecord {
+	f, err := os.Open(path)
 	if err != nil {
-		return
+		return nil
 	}
 	defer f.Close()
+	var recs []UsageRecord
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		var rec UsageRecord
 		if json.Unmarshal(scanner.Bytes(), &rec) == nil {
-			s.records = append(s.records, rec)
+			recs = append(recs, rec)
 		}
 	}
-	s.trim()
+	return recs
 }
 
 func (s *usageLog) trim() {
@@ -105,6 +151,7 @@ func (s *usageLog) flush() error {
 			buf = append(buf, '\n')
 		}
 	}
+	s.rotateIfNeeded(int64(len(buf)))
 	f, err := os.OpenFile(s.Path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		return err
@@ -118,6 +165,20 @@ func (s *usageLog) flush() error {
 		return err
 	}
 	return f.Sync()
+}
+
+// rotateIfNeeded shifts usage.jsonl to usage.jsonl.N once the next append would
+// push it past maxUsageLogBytes, keeping at most usageLogBackups rotated files.
+func (s *usageLog) rotateIfNeeded(incoming int64) {
+	fi, err := os.Stat(s.Path)
+	if err != nil || fi.Size()+incoming <= maxUsageLogBytes {
+		return
+	}
+	_ = os.Remove(s.rotatedPath(usageLogBackups))
+	for i := usageLogBackups - 1; i >= 1; i-- {
+		_ = os.Rename(s.rotatedPath(i), s.rotatedPath(i+1))
+	}
+	_ = os.Rename(s.Path, s.rotatedPath(1))
 }
 
 // trendGranularity picks the bucket size for the trend chart: daily for
@@ -165,11 +226,16 @@ func trendBucketer(layout string, width time.Duration, loc *time.Location) func(
 }
 
 func (s *usageLog) snapshot(days int) map[string]any {
+	cutoff := time.Now().AddDate(0, 0, -days)
 	s.mu.Lock()
-	recs := append([]UsageRecord(nil), s.records...)
+	recs := make([]UsageRecord, 0, len(s.records))
+	for _, rec := range s.records {
+		if !rec.Time.Before(cutoff) {
+			recs = append(recs, rec)
+		}
+	}
 	s.mu.Unlock()
 
-	cutoff := time.Now().AddDate(0, 0, -days)
 	loc := time.Now().Location()
 	nowLocal := time.Now().In(loc)
 	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
@@ -286,10 +352,7 @@ func (s *usageLog) snapshot(days int) map[string]any {
 
 func (s *usageLog) logs(limit, offset int) map[string]any {
 	s.mu.Lock()
-	recs := append([]UsageRecord(nil), s.records...)
-	s.mu.Unlock()
-
-	total := len(recs)
+	total := len(s.records)
 	if offset > total {
 		offset = total
 	}
@@ -301,12 +364,14 @@ func (s *usageLog) logs(limit, offset int) map[string]any {
 	if end < 0 {
 		end = 0
 	}
+	var out []UsageRecord
+	if start < end {
+		out = append(make([]UsageRecord, 0, end-start), s.records[start:end]...)
+	}
+	s.mu.Unlock()
+
 	if start >= end {
 		return map[string]any{"logs": []UsageRecord{}, "total": total}
-	}
-	out := make([]UsageRecord, 0, end-start)
-	for i := start; i < end; i++ {
-		out = append(out, recs[i])
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
 	return map[string]any{"logs": out, "total": total}

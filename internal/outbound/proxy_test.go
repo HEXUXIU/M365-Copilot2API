@@ -1,8 +1,13 @@
 package outbound
 
 import (
+	"bytes"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestRemoveProxyNormalizesAndRejectsMissing(t *testing.T) {
@@ -34,6 +39,41 @@ func TestDirectTransportConnectionPoolSettings(t *testing.T) {
 	}
 	if c.HTTP.Timeout != 0 {
 		t.Fatalf("shared streaming client must keep an open-ended timeout, got %v", c.HTTP.Timeout)
+	}
+}
+
+func TestWebSocketDialerReadsFramesLargerThanReadBuffer(t *testing.T) {
+	c := directClients()
+	if c.WebSocket.ReadBufferSize != 64*1024 {
+		t.Fatalf("ReadBufferSize=%d, want 65536", c.WebSocket.ReadBufferSize)
+	}
+	payload := make([]byte, 512*1024)
+	for i := range payload {
+		payload[i] = byte('a' + i%26)
+	}
+	up := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := up.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteMessage(websocket.TextMessage, payload)
+	}))
+	defer srv.Close()
+
+	dialer := *c.WebSocket
+	conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, msg, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read large frame: %v", err)
+	}
+	if len(msg) != len(payload) || !bytes.Equal(msg, payload) {
+		t.Fatalf("large frame truncated: got %d bytes want %d", len(msg), len(payload))
 	}
 }
 

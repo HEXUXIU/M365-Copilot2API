@@ -54,8 +54,11 @@ func directClients() *Clients {
 		HTTP: &http.Client{Transport: t},
 		WebSocket: &websocket.Dialer{
 			HandshakeTimeout: 20 * time.Second,
-			ReadBufferSize:   256 * 1024,
-			WriteBufferSize:  16 * 1024,
+			// gorilla only uses this to size the bufio.Reader; frames larger than
+			// the buffer are streamed through readRemaining, and no ReadLimit is
+			// set, so 64KB costs nothing beyond a few extra reads on big frames.
+			ReadBufferSize:  64 * 1024,
+			WriteBufferSize: 16 * 1024,
 			NetDialContext:   t.DialContext,
 			TLSClientConfig:  wsTLSConf,
 		},

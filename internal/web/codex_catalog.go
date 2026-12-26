@@ -73,6 +73,26 @@ var gatewayModels = []modelSpec{
 	{ID: "flux-4", Owner: "microsoft-365", DisplayName: "Flux 4", Image: true},
 	{ID: "claude-sonnet", Owner: "anthropic-via-microsoft-365", Tools: true},
 	{ID: "claude-sonnet-reasoning", Owner: "anthropic-via-microsoft-365", Tools: true},
+	{ID: "gpt-6", Owner: "microsoft-365", DisplayName: "GPT-6", Tools: true},
+	{ID: "gpt-6-astra", Owner: "microsoft-365", DisplayName: "GPT-6 Astra", Tools: true},
+	{ID: "gpt-6-sol", Owner: "microsoft-365", DisplayName: "GPT-6 Sol", Tools: true},
+	{ID: "gpt-6-sol-chat", Owner: "microsoft-365", DisplayName: "GPT-6 Sol Chat", Tools: true},
+	{ID: "gpt-6.1-sol", Owner: "microsoft-365", DisplayName: "GPT-6.1 Sol", Tools: true},
+	{ID: "gpt-6.2", Owner: "microsoft-365", DisplayName: "GPT-6.2", Tools: true},
+	{ID: "gpt-6.2-chat", Owner: "microsoft-365", DisplayName: "GPT-6.2 Chat", Tools: true},
+	{ID: "gpt-6.2-sol", Owner: "microsoft-365", DisplayName: "GPT-6.2 Sol", Tools: true},
+	{ID: "gpt-6.2-astra", Owner: "microsoft-365", DisplayName: "GPT-6.2 Astra", Tools: true},
+	{ID: "gpt-6.3-astra", Owner: "microsoft-365", DisplayName: "GPT-6.3 Astra", Tools: true},
+	{ID: "gpt-6.3-supernova", Owner: "microsoft-365", DisplayName: "GPT-6.3 Supernova", Tools: true},
+	{ID: "claude-sonnet-5", Owner: "anthropic-via-microsoft-365", DisplayName: "Claude Sonnet 5", Tools: true},
+	{ID: "claude-container", Owner: "anthropic-via-microsoft-365", DisplayName: "Claude Container", Tools: true},
+	{ID: "grok-auto", Owner: "xai-via-microsoft-365", DisplayName: "Grok Auto", Tools: true},
+	{ID: "grok-reasoning", Owner: "xai-via-microsoft-365", DisplayName: "Grok Reasoning", Tools: true},
+	{ID: "deepseek-flash", Owner: "deepseek-via-microsoft-365", DisplayName: "DeepSeek Flash", Tools: true},
+	{ID: "mai-pro", Owner: "microsoft-365", DisplayName: "MAI Pro", Tools: true},
+	{ID: "mai-flash", Owner: "microsoft-365", DisplayName: "MAI Flash", Tools: true},
+	{ID: "muse-spark", Owner: "microsoft-365", DisplayName: "Muse Spark", Tools: true},
+	{ID: "fastmax", Owner: "microsoft-365", DisplayName: "FastMax", Tools: true},
 }
 
 // isImageModel reports whether a public model id routes to the image
@@ -132,6 +152,14 @@ func knownUpstreamTones() []string {
 		"Gpt_5_5_Chat", "Gpt_5_5_Reasoning",
 		"Gpt_5_6_Reasoning",
 		"Claude_Sonnet", "Claude_Sonnet_Reasoning",
+		"Claude_Sonnet_5", "Claude_Container",
+		"Gpt_6_Reasoning", "Gpt_6_Astra_Reasoning",
+		"Gpt_6_Sol_Reasoning", "Gpt_6_Sol_Chat",
+		"Gpt_61_Sol_Reasoning",
+		"Gpt_62_Reasoning", "Gpt_62_Chat", "Gpt_62_Sol_Reasoning", "Gpt_62_Astra_Reasoning",
+		"Gpt_63_Astra_Reasoning", "Gpt_63_Supernova_Reasoning",
+		"Grok_Auto", "Grok_Reasoning",
+		"DeepSeek_Flash", "Mai_Pro", "Mai_Flash", "Muse_Spark", "FastMax",
 	}
 }
 
@@ -302,6 +330,16 @@ func reasoningTone(model, effort string) (string, error) {
 		return "Gpt_5_5_Reasoning", nil
 	case "gpt-5.6":
 		return "Gpt_5_6_Reasoning", nil
+	case "gpt-6-sol-chat":
+		return "Gpt_6_Sol_Reasoning", nil
+	case "gpt-6.2-chat":
+		return "Gpt_62_Reasoning", nil
+	case "gpt-6", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol",
+		"gpt-6.2", "gpt-6.2-sol", "gpt-6.2-astra",
+		"gpt-6.3-astra", "gpt-6.3-supernova",
+		"claude-sonnet-5", "claude-container",
+		"grok-auto", "deepseek-flash", "mai-pro", "mai-flash", "muse-spark", "fastmax":
+		return base, nil
 	default:
 		return "Gpt_5_5_Reasoning", nil
 	}

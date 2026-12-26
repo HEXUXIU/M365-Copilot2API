@@ -1663,6 +1663,46 @@ func modelTone(model string) string {
 		return "Claude_Sonnet"
 	case "claude-sonnet-reasoning":
 		return "Claude_Sonnet_Reasoning"
+	case "gpt-6":
+		return "Gpt_6_Reasoning"
+	case "gpt-6-astra":
+		return "Gpt_6_Astra_Reasoning"
+	case "gpt-6-sol":
+		return "Gpt_6_Sol_Reasoning"
+	case "gpt-6-sol-chat":
+		return "Gpt_6_Sol_Chat"
+	case "gpt-6.1-sol":
+		return "Gpt_61_Sol_Reasoning"
+	case "gpt-6.2":
+		return "Gpt_62_Reasoning"
+	case "gpt-6.2-chat":
+		return "Gpt_62_Chat"
+	case "gpt-6.2-sol":
+		return "Gpt_62_Sol_Reasoning"
+	case "gpt-6.2-astra":
+		return "Gpt_62_Astra_Reasoning"
+	case "gpt-6.3-astra":
+		return "Gpt_63_Astra_Reasoning"
+	case "gpt-6.3-supernova":
+		return "Gpt_63_Supernova_Reasoning"
+	case "claude-sonnet-5":
+		return "Claude_Sonnet_5"
+	case "claude-container":
+		return "Claude_Container"
+	case "grok-auto":
+		return "Grok_Auto"
+	case "grok-reasoning":
+		return "Grok_Reasoning"
+	case "deepseek-flash":
+		return "DeepSeek_Flash"
+	case "mai-pro":
+		return "Mai_Pro"
+	case "mai-flash":
+		return "Mai_Flash"
+	case "muse-spark":
+		return "Muse_Spark"
+	case "fastmax":
+		return "FastMax"
 	case "gpt-5.4-quick":
 		return "Gpt_5_4_Chat"
 	case "gpt-5.3-think-deeper":

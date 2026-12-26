@@ -15,6 +15,16 @@ func withCleanRegistry(t *testing.T) {
 	t.Cleanup(func() { GlobalToolRegistry = prev })
 }
 
+// ageBucket rewinds a bucket's activity marker so expiry can be exercised
+// without sleeping on wall-clock timers.
+func ageBucket(tenant string, d time.Duration) {
+	GlobalToolRegistry.mu.Lock()
+	if b := GlobalToolRegistry.buckets[tenant]; b != nil {
+		b.lastActive = time.Now().Add(-d)
+	}
+	GlobalToolRegistry.mu.Unlock()
+}
+
 func toolNames(tools []Tool) []string {
 	names := make([]string, 0, len(tools))
 	for _, tool := range tools {
@@ -136,14 +146,11 @@ func TestToolBucketExpiresAndIsFreed(t *testing.T) {
 
 func TestToolBucketTTLIsSlidingOnRead(t *testing.T) {
 	withCleanRegistry(t)
-	prev := toolBucketTTL
-	toolBucketTTL = 80 * time.Millisecond
-	t.Cleanup(func() { toolBucketTTL = prev })
 
 	GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "read_file"}})
 	GlobalToolRegistry.MergeToolsForTenant("tenant-b", []Tool{{Name: "run_shell"}})
-	for i := 0; i < 4; i++ {
-		time.Sleep(50 * time.Millisecond)
+	for i := 0; i < 3; i++ {
+		ageBucket("tenant-a", toolBucketTTL/2)
 		if got := toolNames(GlobalToolRegistry.ListToolsForTenant("tenant-a")); len(got) != 1 || got[0] != "read_file" {
 			t.Fatalf("actively read bucket lost tools at step %d: %v", i, got)
 		}
@@ -151,34 +158,34 @@ func TestToolBucketTTLIsSlidingOnRead(t *testing.T) {
 			t.Fatalf("tenant-b isolation broken at step %d: %v", i, got)
 		}
 	}
+	ageBucket("tenant-a", 2*toolBucketTTL)
+	GlobalToolRegistry.ListToolsForTenant("tenant-b")
+	if got := GlobalToolRegistry.ListToolsForTenant("tenant-a"); len(got) != 0 {
+		t.Fatalf("bucket idle for a full window was not swept: %v", got)
+	}
 }
 
 func TestToolBucketTTLIsSlidingOnMerge(t *testing.T) {
 	withCleanRegistry(t)
-	prev := toolBucketTTL
-	toolBucketTTL = 80 * time.Millisecond
-	t.Cleanup(func() { toolBucketTTL = prev })
 
 	GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "read_file"}})
-	for i := 0; i < 4; i++ {
-		time.Sleep(50 * time.Millisecond)
+	for i := 0; i < 3; i++ {
+		ageBucket("tenant-a", toolBucketTTL/2)
 		GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "write_file"}})
-	}
-	if got := toolNames(GlobalToolRegistry.ListToolsForTenant("tenant-a")); len(got) != 2 {
-		t.Fatalf("actively merged bucket lost tools: %v", got)
+		if got := toolNames(GlobalToolRegistry.ListToolsForTenant("tenant-a")); len(got) != 2 {
+			t.Fatalf("actively merged bucket lost tools at step %d: %v", i, got)
+		}
 	}
 }
 
 func TestToolBucketResolveToolsRefreshesTTL(t *testing.T) {
 	withCleanRegistry(t)
-	prev := toolBucketTTL
-	toolBucketTTL = 80 * time.Millisecond
-	t.Cleanup(func() { toolBucketTTL = prev })
 
 	GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "read_file"}})
 	GlobalToolRegistry.MergeToolsForTenant("tenant-b", []Tool{{Name: "run_shell"}})
-	for i := 0; i < 4; i++ {
-		time.Sleep(50 * time.Millisecond)
+	for i := 0; i < 3; i++ {
+		ageBucket("tenant-a", toolBucketTTL/2)
+		ageBucket("tenant-b", toolBucketTTL/2)
 		if got := toolNames(GlobalToolRegistry.resolveTools("tenant-a")); len(got) != 1 || got[0] != "read_file" {
 			t.Fatalf("resolveTools lost tools at step %d: %v", i, got)
 		}

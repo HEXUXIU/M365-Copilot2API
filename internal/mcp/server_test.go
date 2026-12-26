@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -119,18 +120,85 @@ func TestToolBucketExpiresAndIsFreed(t *testing.T) {
 	t.Cleanup(func() { toolBucketTTL = prev })
 
 	GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "read_file"}})
-	if len(GlobalToolRegistry.ListToolsForTenant("tenant-a")) != 1 {
-		t.Fatal("tools missing right after merge")
-	}
+	// No access at all for a full window: any later sweep must drop the bucket.
 	time.Sleep(40 * time.Millisecond)
+	GlobalToolRegistry.MergeToolsForTenant("tenant-b", []Tool{{Name: "run_shell"}})
 	if got := GlobalToolRegistry.ListToolsForTenant("tenant-a"); len(got) != 0 {
 		t.Fatalf("expired bucket still listed: %v", toolNames(got))
 	}
 	GlobalToolRegistry.mu.RLock()
 	buckets := len(GlobalToolRegistry.buckets)
 	GlobalToolRegistry.mu.RUnlock()
-	if buckets != 0 {
+	if buckets != 1 {
 		t.Fatalf("expired bucket not freed, buckets=%d", buckets)
+	}
+}
+
+func TestToolBucketTTLIsSlidingOnRead(t *testing.T) {
+	withCleanRegistry(t)
+	prev := toolBucketTTL
+	toolBucketTTL = 80 * time.Millisecond
+	t.Cleanup(func() { toolBucketTTL = prev })
+
+	GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "read_file"}})
+	GlobalToolRegistry.MergeToolsForTenant("tenant-b", []Tool{{Name: "run_shell"}})
+	for i := 0; i < 4; i++ {
+		time.Sleep(50 * time.Millisecond)
+		if got := toolNames(GlobalToolRegistry.ListToolsForTenant("tenant-a")); len(got) != 1 || got[0] != "read_file" {
+			t.Fatalf("actively read bucket lost tools at step %d: %v", i, got)
+		}
+		if got := toolNames(GlobalToolRegistry.ListToolsForTenant("tenant-b")); len(got) != 1 || got[0] != "run_shell" {
+			t.Fatalf("tenant-b isolation broken at step %d: %v", i, got)
+		}
+	}
+}
+
+func TestToolBucketTTLIsSlidingOnMerge(t *testing.T) {
+	withCleanRegistry(t)
+	prev := toolBucketTTL
+	toolBucketTTL = 80 * time.Millisecond
+	t.Cleanup(func() { toolBucketTTL = prev })
+
+	GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "read_file"}})
+	for i := 0; i < 4; i++ {
+		time.Sleep(50 * time.Millisecond)
+		GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "write_file"}})
+	}
+	if got := toolNames(GlobalToolRegistry.ListToolsForTenant("tenant-a")); len(got) != 2 {
+		t.Fatalf("actively merged bucket lost tools: %v", got)
+	}
+}
+
+func TestToolBucketResolveToolsRefreshesTTL(t *testing.T) {
+	withCleanRegistry(t)
+	prev := toolBucketTTL
+	toolBucketTTL = 80 * time.Millisecond
+	t.Cleanup(func() { toolBucketTTL = prev })
+
+	GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "read_file"}})
+	GlobalToolRegistry.MergeToolsForTenant("tenant-b", []Tool{{Name: "run_shell"}})
+	for i := 0; i < 4; i++ {
+		time.Sleep(50 * time.Millisecond)
+		if got := toolNames(GlobalToolRegistry.resolveTools("tenant-a")); len(got) != 1 || got[0] != "read_file" {
+			t.Fatalf("resolveTools lost tools at step %d: %v", i, got)
+		}
+		if got := toolNames(GlobalToolRegistry.resolveTools("tenant-b")); len(got) != 1 || got[0] != "run_shell" {
+			t.Fatalf("tenant-b isolation broken at step %d: %v", i, got)
+		}
+	}
+}
+
+func TestToolRegistryConcurrentAccess(t *testing.T) {
+	withCleanRegistry(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "read_file"}}) }()
+		go func() { defer wg.Done(); GlobalToolRegistry.ListToolsForTenant("tenant-a") }()
+	}
+	wg.Wait()
+	if got := toolNames(GlobalToolRegistry.ListToolsForTenant("tenant-a")); len(got) != 1 {
+		t.Fatalf("concurrent access changed tools: %v", got)
 	}
 }
 

@@ -21,15 +21,20 @@ type ToolProvider interface {
 // declared by one tenant is never visible to another one.
 var GlobalToolRegistry = &toolRegistry{buckets: map[string]*toolBucket{}}
 
-// toolBucketTTL drops a tenant's tools once it stopped declaring them, so the
-// registry neither leaks across tenants nor grows without bound.
-var toolBucketTTL = time.Hour
+// toolBucketTTL is the sliding window after which a tenant's tools are dropped.
+// Clients only redeclare tools when they send a request, so a long conversation
+// or an idle stretch between turns must not make an actively used bucket
+// disappear: reading or merging a bucket pushes its deadline forward, and only
+// a bucket with no access at all for a full window is swept. Six hours covers a
+// long working session plus lunch and a few context switches, while still
+// bounding memory for tenants that are gone for good.
+var toolBucketTTL = 6 * time.Hour
 
 const maxToolsPerTenant = 512
 
 type toolBucket struct {
-	tools   []Tool
-	updated time.Time
+	tools      []Tool
+	lastActive time.Time
 }
 
 type toolRegistry struct {
@@ -39,7 +44,7 @@ type toolRegistry struct {
 
 func (r *toolRegistry) sweepLocked(now time.Time) {
 	for tenant, b := range r.buckets {
-		if now.Sub(b.updated) > toolBucketTTL {
+		if now.Sub(b.lastActive) > toolBucketTTL {
 			delete(r.buckets, tenant)
 		}
 	}
@@ -68,17 +73,19 @@ func (r *toolRegistry) merge(tenant string, tools []Tool) {
 	if len(b.tools) > maxToolsPerTenant {
 		b.tools = append([]Tool(nil), b.tools[len(b.tools)-maxToolsPerTenant:]...)
 	}
-	b.updated = now
+	b.lastActive = now
 }
 
 func (r *toolRegistry) list(tenant string) []Tool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sweepLocked(time.Now())
+	now := time.Now()
+	r.sweepLocked(now)
 	b := r.buckets[tenant]
 	if b == nil {
 		return nil
 	}
+	b.lastActive = now
 	return append([]Tool(nil), b.tools...)
 }
 
@@ -86,7 +93,7 @@ func (r *toolRegistry) list(tenant string) []Tool {
 func (r *toolRegistry) RegisterTools(tools []Tool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.buckets[""] = &toolBucket{tools: append([]Tool(nil), tools...), updated: time.Now()}
+	r.buckets[""] = &toolBucket{tools: append([]Tool(nil), tools...), lastActive: time.Now()}
 }
 
 // MergeTools adds tools that are not already in the unscoped bucket by name.
@@ -108,14 +115,17 @@ func (r *toolRegistry) ListToolsForTenant(tenant string) []Tool { return r.list(
 func (r *toolRegistry) resolveTools(tenant string) []Tool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sweepLocked(time.Now())
-	if b, ok := r.buckets[tenant]; ok {
-		return append([]Tool(nil), b.tools...)
+	now := time.Now()
+	r.sweepLocked(now)
+	b, ok := r.buckets[tenant]
+	if !ok {
+		b = r.buckets[""]
 	}
-	if b, ok := r.buckets[""]; ok {
-		return append([]Tool(nil), b.tools...)
+	if b == nil {
+		return nil
 	}
-	return nil
+	b.lastActive = now
+	return append([]Tool(nil), b.tools...)
 }
 
 // ClearTools clears every bucket.

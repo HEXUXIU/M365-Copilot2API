@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -151,6 +152,62 @@ func sseToolsList(t *testing.T, srv *httptest.Server, sseURL string) []string {
 			names = append(names, tool.Name)
 		}
 		return names
+	}
+}
+
+func withCleanTenantTokens(t *testing.T, ttl time.Duration) {
+	t.Helper()
+	prevTTL := mcpTenantTokenTTL
+	prev := mcpTenantTokens.m
+	mcpTenantTokenTTL = ttl
+	mcpTenantTokens.m = map[string]mcpTenantToken{}
+	t.Cleanup(func() {
+		mcpTenantTokenTTL = prevTTL
+		mcpTenantTokens.m = prev
+	})
+}
+
+func TestMCPTenantTokenRefreshedOnUse(t *testing.T) {
+	withCleanTenantTokens(t, 100*time.Millisecond)
+	token := issueMCPTenantToken("tenant-a")
+	if token == "" {
+		t.Fatal("no token issued")
+	}
+	// Each lookup lands inside the window and must push the deadline forward, so
+	// the token survives well past its original expiry.
+	for i := 0; i < 4; i++ {
+		time.Sleep(60 * time.Millisecond)
+		tenant, ok := lookupMCPTenantToken(token)
+		if !ok || tenant != "tenant-a" {
+			t.Fatalf("token expired while in use at step %d (ok=%v tenant=%q)", i, ok, tenant)
+		}
+	}
+}
+
+func TestMCPTenantTokenExpiresWhenUnused(t *testing.T) {
+	withCleanTenantTokens(t, 40*time.Millisecond)
+	token := issueMCPTenantToken("tenant-a")
+	time.Sleep(80 * time.Millisecond)
+	if tenant, ok := lookupMCPTenantToken(token); ok || tenant != "" {
+		t.Fatalf("idle token still valid: ok=%v tenant=%q", ok, tenant)
+	}
+	if _, ok := lookupMCPTenantToken("deadbeef"); ok {
+		t.Fatal("unknown token resolved to a tenant")
+	}
+}
+
+func TestMCPTenantTokenConcurrentUse(t *testing.T) {
+	withCleanTenantTokens(t, time.Second)
+	token := issueMCPTenantToken("tenant-a")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); issueMCPTenantToken("tenant-b") }()
+		go func() { defer wg.Done(); lookupMCPTenantToken(token) }()
+	}
+	wg.Wait()
+	if tenant, ok := lookupMCPTenantToken(token); !ok || tenant != "tenant-a" {
+		t.Fatalf("token lost under concurrent use: ok=%v tenant=%q", ok, tenant)
 	}
 }
 

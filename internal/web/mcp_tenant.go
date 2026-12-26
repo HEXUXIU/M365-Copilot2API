@@ -9,10 +9,13 @@ import (
 	"time"
 )
 
-// mcpTenantTokenTTL bounds how long an opaque SSE tenant token stays valid. The
-// token only has to outlive the upstream MCP round trip of the request that
-// issued it, so an hour is generous while keeping the map from growing forever.
-const mcpTenantTokenTTL = time.Hour
+// mcpTenantTokenTTL bounds how long an opaque SSE tenant token stays valid
+// without being used. A successful lookup extends the deadline, so a token
+// keeps working for as long as the session that holds it is alive and only
+// goes away once nothing has presented it for a full window. Six hours matches
+// the tool bucket window: long enough that an in-flight conversation never
+// loses its tenant mid-way, short enough that abandoned tokens do not pile up.
+var mcpTenantTokenTTL = 6 * time.Hour
 
 type mcpTenantToken struct {
 	tenant  string
@@ -63,6 +66,8 @@ func lookupMCPTenantToken(token string) (string, bool) {
 		delete(mcpTenantTokens.m, token)
 		return "", false
 	}
+	v.expires = now.Add(mcpTenantTokenTTL)
+	mcpTenantTokens.m[token] = v
 	return v.tenant, true
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -511,6 +512,42 @@ func newAccountHealth() *accountHealth {
 	}
 }
 
+func briefError(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.Join(strings.Fields(err.Error()), " ")
+	if len(s) > 200 {
+		return s[:200] + "..."
+	}
+	return s
+}
+
+// setCooldownLocked logs only when an account newly enters cooldown, not every
+// time a request extends an existing one.
+func (h *accountHealth) setCooldownLocked(accountID string, until time.Time, category ErrorCategory, err error) {
+	now := time.Now()
+	existing, ok := h.cooldown[accountID]
+	newly := !ok || !now.Before(existing)
+	h.cooldown[accountID] = until
+	if newly && until.After(now) {
+		log.Printf("[account-cooldown] account=%s category=%s until=%s reason=%q", accountID, category, until.Format(time.RFC3339), briefError(err))
+	}
+}
+
+// markAuthExcludedLocked records a hard auth failure and logs the exclusion once
+// per account episode.
+func (h *accountHealth) markAuthExcludedLocked(accountID string, category ErrorCategory, reason string, err error) {
+	newly := !h.authFail[accountID]
+	h.authFail[accountID] = true
+	if reason != "" {
+		h.authFailReason[accountID] = reason
+	}
+	if newly {
+		log.Printf("[account-excluded] account=%s category=%s reason=%q error=%q", accountID, category, reason, briefError(err))
+	}
+}
+
 // LastCategory reports the most recent failure category recorded by
 // MarkFailure. resolveAccount uses it to distinguish local network failures
 // from upstream rate limiting (issue #79).
@@ -596,7 +633,7 @@ func (h *accountHealth) MarkImageLimited(accountID string) {
 	defer h.mu.Unlock()
 	h.imageLimited[accountID] = true
 	h.imageLimitUntil[accountID] = time.Now().Add(24 * time.Hour)
-	h.cooldown[accountID] = time.Now().Add(24 * time.Hour)
+	h.setCooldownLocked(accountID, time.Now().Add(24*time.Hour), ErrorCategory("IMAGE_LIMIT"), nil)
 }
 
 func (h *accountHealth) ImageLimited(accountID string) bool {
@@ -710,7 +747,7 @@ func (h *accountHealth) MarkFailure(accountID string, err error, window time.Dur
 	h.mu.Unlock()
 	if cat == CategoryGlobalUnavailable {
 		h.mu.Lock()
-		h.cooldown[accountID] = time.Now().Add(CooldownForCategory(cat, 0, 1))
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, 0, 1)), cat, err)
 		h.mu.Unlock()
 		return
 	}
@@ -723,7 +760,7 @@ func (h *accountHealth) MarkFailure(accountID string, err error, window time.Dur
 		h.limited[accountID] = true
 		delete(h.authFail, accountID)
 		delete(h.authFailReason, accountID)
-		h.cooldown[accountID] = time.Now().Add(CooldownForCategory(cat, RetryAfterSeconds(err), h.quotaAttempts[accountID]))
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, RetryAfterSeconds(err), h.quotaAttempts[accountID])), cat, err)
 		h.mu.Unlock()
 		return
 	}
@@ -731,25 +768,19 @@ func (h *accountHealth) MarkFailure(accountID string, err error, window time.Dur
 	defer h.mu.Unlock()
 	switch cat {
 	case CategoryAuthExpired401:
-		cooldown := CooldownForCategory(cat, 0, 1)
-		h.cooldown[accountID] = time.Now().Add(cooldown)
-		h.authFail[accountID] = true
-		delete(h.limited, accountID)
+		reason := "401"
 		var httpErr *UpstreamHTTPError
 		if errors.As(err, &httpErr) {
-			h.authFailReason[accountID] = fmt.Sprintf("%d", httpErr.Status)
+			reason = fmt.Sprintf("%d", httpErr.Status)
 		} else {
 			var dialErr *chathub.DialError
-			if errors.As(err, &dialErr) {
-				if dialErr.Status != 0 {
-					h.authFailReason[accountID] = fmt.Sprintf("%d", dialErr.Status)
-				} else {
-					h.authFailReason[accountID] = "401"
-				}
-			} else {
-				h.authFailReason[accountID] = "401"
+			if errors.As(err, &dialErr) && dialErr.Status != 0 {
+				reason = fmt.Sprintf("%d", dialErr.Status)
 			}
 		}
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, 0, 1)), cat, err)
+		h.markAuthExcludedLocked(accountID, cat, reason, err)
+		delete(h.limited, accountID)
 		return
 	case CategoryForbidden403:
 		var httpErr403 *UpstreamHTTPError
@@ -760,55 +791,49 @@ func (h *accountHealth) MarkFailure(accountID string, err error, window time.Dur
 		if errors.As(err, &dialErr403) && dialErr403.Kind == "DESIGNER_DISABLED" {
 			return
 		}
-		h.cooldown[accountID] = time.Now().Add(CooldownForCategory(cat, 0, 1))
-		h.authFail[accountID] = true
-		delete(h.limited, accountID)
-		h.authFailReason[accountID] = "403"
+		reason := "403"
 		if httpErr403 != nil {
-			h.authFailReason[accountID] = fmt.Sprintf("%d", httpErr403.Status)
-		} else {
-			if dialErr403 != nil && dialErr403.Status != 0 {
-				h.authFailReason[accountID] = fmt.Sprintf("%d", dialErr403.Status)
-			}
+			reason = fmt.Sprintf("%d", httpErr403.Status)
+		} else if dialErr403 != nil && dialErr403.Status != 0 {
+			reason = fmt.Sprintf("%d", dialErr403.Status)
 		}
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, 0, 1)), cat, err)
+		h.markAuthExcludedLocked(accountID, cat, reason, err)
+		delete(h.limited, accountID)
 		return
 	case CategoryOverload503:
 		delete(h.authFail, accountID)
 		delete(h.authFailReason, accountID)
 		delete(h.limited, accountID)
-		h.cooldown[accountID] = time.Now().Add(CooldownForCategory(cat, RetryAfterSeconds(err), 1))
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, RetryAfterSeconds(err), 1)), cat, err)
 		return
 	case CategorySOCKS5, CategoryDNS, CategoryTCP, CategoryTLS, CategoryWSHandshake, CategoryWSReadTimeout, CategoryWSWriteTimeout:
 		delete(h.authFail, accountID)
 		delete(h.authFailReason, accountID)
 		delete(h.limited, accountID)
-		cd := CooldownForCategory(cat, 0, 1)
-		h.cooldown[accountID] = time.Now().Add(cd)
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, 0, 1)), cat, err)
 		return
 	case CategoryUpstreamStructured:
-		cd := CooldownForCategory(cat, 0, 1)
-		h.cooldown[accountID] = time.Now().Add(cd)
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, 0, 1)), cat, err)
 		return
 	case CategoryUserBanned:
-		h.authFail[accountID] = true
-		h.authFailReason[accountID] = "banned"
-		h.cooldown[accountID] = time.Now().Add(CooldownForCategory(cat, 0, 1))
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, 0, 1)), cat, err)
+		h.markAuthExcludedLocked(accountID, cat, "banned", err)
 		return
 	case CategoryUserThrottled:
-		h.authFail[accountID] = true
-		h.authFailReason[accountID] = "throttled"
-		h.cooldown[accountID] = time.Now().Add(CooldownForCategory(cat, 0, 1))
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, 0, 1)), cat, err)
+		h.markAuthExcludedLocked(accountID, cat, "throttled", err)
 		return
 	case CategoryInsufficientTokens:
 		delete(h.authFail, accountID)
 		delete(h.authFailReason, accountID)
 		h.limited[accountID] = true
-		h.cooldown[accountID] = time.Now().Add(CooldownForCategory(cat, 0, 1))
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, 0, 1)), cat, err)
 		return
 	case CategoryRetryable422:
 		delete(h.authFail, accountID)
 		delete(h.authFailReason, accountID)
-		h.cooldown[accountID] = time.Now().Add(CooldownForCategory(cat, 0, 1))
+		h.setCooldownLocked(accountID, time.Now().Add(CooldownForCategory(cat, 0, 1)), cat, err)
 		return
 	default:
 		delete(h.authFail, accountID)
@@ -817,7 +842,7 @@ func (h *accountHealth) MarkFailure(accountID string, err error, window time.Dur
 		if cd > 30*time.Second {
 			cd = 30 * time.Second
 		}
-		h.cooldown[accountID] = time.Now().Add(cd)
+		h.setCooldownLocked(accountID, time.Now().Add(cd), cat, err)
 	}
 }
 

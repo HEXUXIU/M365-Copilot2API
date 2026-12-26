@@ -22,6 +22,33 @@ func TestAnthropicErrorEnvelope(t *testing.T) {
 		t.Fatal("missing json content type")
 	}
 }
+func TestAnthropicEntitlementUsesPermissionError(t *testing.T) {
+	rr := httptest.NewRecorder()
+	raw := []byte(`{"error":{"message":"model \"gpt-5.5\": requires a Premium license","code":"model_not_entitled"}}`)
+	writeAnthropicUpstreamError(rr, 403, raw)
+
+	var v struct {
+		Type  string `json:"type"`
+		Error struct {
+			Type    string `json:"type"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &v); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if v.Error.Type != "permission_error" {
+		t.Fatalf("type = %q, want permission_error (body %s)", v.Error.Type, rr.Body.String())
+	}
+	if v.Error.Code != modelNotEntitledCode {
+		t.Fatalf("code = %q, want %q", v.Error.Code, modelNotEntitledCode)
+	}
+	if !strings.Contains(v.Error.Message, `model "gpt-5.5"`) {
+		t.Fatalf("message lost model name: %q", v.Error.Message)
+	}
+}
+
 func TestOpenAIErrorEnvelopeAndExtraction(t *testing.T) {
 	rr := httptest.NewRecorder()
 	writeResponsesError(rr, 409, "tool_round_limit", "limit reached")

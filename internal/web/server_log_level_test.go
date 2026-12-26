@@ -25,9 +25,9 @@ func captureLog(t *testing.T, fn func()) string {
 
 func withLogLevel(t *testing.T, level string) {
 	t.Helper()
-	prev := configuredLogLevel
-	configuredLogLevel = debugLevelRank(level)
-	t.Cleanup(func() { configuredLogLevel = prev })
+	prev := currentLogLevelRank()
+	setLogLevel(level)
+	t.Cleanup(func() { setLogLevelRank(prev) })
 }
 
 // The default level must keep per-request timing/trace lines out of the log so
@@ -36,8 +36,9 @@ func TestTimingLogsSuppressedAtDefaultLevel(t *testing.T) {
 	if v := os.Getenv("M365_LOG_LEVEL"); strings.TrimSpace(v) != "" {
 		t.Skipf("M365_LOG_LEVEL=%q overrides the default", v)
 	}
-	if got := debugLevelRank("info"); configuredLogLevel != got {
-		t.Fatalf("default log level = %d, want info (%d)", configuredLogLevel, got)
+	withLogLevel(t, "info")
+	if got := currentLogLevelRank(); got != debugLevelRank("info") {
+		t.Fatalf("default log level = %d, want info (%d)", got, debugLevelRank("info"))
 	}
 	out := captureLog(t, func() {
 		logDebugf("[req-trace] id=%s stage=body_parsed messages=%d", "r1", 3)
@@ -59,6 +60,16 @@ func TestTimingLogsEmittedAtDebugLevel(t *testing.T) {
 	}
 }
 
+func TestUppercaseDebugLevelEnablesDebugLogs(t *testing.T) {
+	withLogLevel(t, "DEBUG")
+	out := captureLog(t, func() {
+		logDebugf("[req-trace] id=%s stage=body_parsed messages=%d", "r1", 3)
+	})
+	if !strings.Contains(out, "[req-trace] id=r1 stage=body_parsed messages=3") {
+		t.Fatalf("uppercase DEBUG must emit timing/trace logs, got %q", out)
+	}
+}
+
 // Per-request summaries and errors keep using log.Printf and must stay visible
 // at the default level.
 func TestSummaryLogsStayAtDefaultLevel(t *testing.T) {
@@ -75,7 +86,7 @@ func TestSummaryLogsStayAtDefaultLevel(t *testing.T) {
 }
 
 func TestLogLevelParsing(t *testing.T) {
-	for level, want := range map[string]int{"debug": 0, "info": 1, "warn": 2, "error": 3, "silent": 4, "": 1, "nonsense": 1} {
+	for level, want := range map[string]int{"debug": 0, "DEBUG": 0, "Info": 1, "WARN": 2, "error": 3, "silent": 4, "": 1, "nonsense": 1} {
 		if got := debugLevelRank(level); got != want {
 			t.Fatalf("debugLevelRank(%q) = %d, want %d", level, got, want)
 		}

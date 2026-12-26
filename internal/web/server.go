@@ -36,14 +36,19 @@ type pendingPKCE struct {
 	RedirectURI string
 }
 
-// configuredLogLevel is the process-wide verbosity, taken from M365_LOG_LEVEL
-// (default info). Per-request timing/trace lines go through logDebugf so a
-// busy gateway does not emit log volume proportional to its QPS, while error,
-// warning and per-request summary lines keep using log.Printf.
-var configuredLogLevel = debugLevelRank(firstNonEmpty(os.Getenv("M365_LOG_LEVEL"), "info"))
+// configuredLogLevel is the process-wide verbosity. It starts from
+// M365_LOG_LEVEL (default info) and is updated whenever settings are loaded or
+// saved from the admin UI, so changing the level at runtime takes effect.
+// Per-request timing/trace lines go through logDebugf so a busy gateway does not
+// emit log volume proportional to its QPS, while error, warning and per-request
+// summary lines keep using log.Printf.
+var (
+	logLevelMu         sync.RWMutex
+	configuredLogLevel = debugLevelRank(firstNonEmpty(os.Getenv("M365_LOG_LEVEL"), "info"))
+)
 
 func logDebugf(format string, args ...any) {
-	if configuredLogLevel > debugLevelRank("debug") {
+	if currentLogLevelRank() > debugLevelRank("debug") {
 		return
 	}
 	log.Printf(format, args...)
@@ -284,7 +289,7 @@ func New() (*Server, error) {
 		chat: func() *chathub.Client {
 			c := chathub.NewClient()
 			c.Trace = func(meta map[string]any) {
-				if configuredLogLevel > debugLevelRank("debug") {
+				if currentLogLevelRank() > debugLevelRank("debug") {
 					return
 				}
 				log.Printf("[multimodal-trace] %s", mustJSON(meta))
@@ -1565,6 +1570,8 @@ func (s *Server) writeFailoverExhausted(w http.ResponseWriter, attempted []strin
 			}
 		}
 	}
+	log.Printf("[failover] exhausted total=%d throttled=%d healthy=%d attempted=%d accounts=%q retry_after=%d",
+		total, throttled, healthy, attemptedCount, strings.Join(attempted, ","), retry)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Retry-After", fmt.Sprint(retry))
 	w.Header().Set("X-M365-Retry-After", fmt.Sprint(retry))
@@ -2275,6 +2282,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "bad json")
 		return
 	}
+	requestedModel := firstNonEmpty(body.Model, "m365-copilot")
 	// Captured before any sticky mechanism (session key, user session, session
 	// resolver, context affinity) fills body.AccountID, so a later routing
 	// failure can tell an explicit client choice from an automatic binding.
@@ -2570,7 +2578,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		answerPrompt = answerReq.Text
 		logDebugf("[req-trace] id=%s stage=answer_start prompt_len=%d native_tools=%d mcp=%s", requestID, len(answerPrompt), len(answerReq.Tools), mcpServerURL)
 		id := "chatcmpl-" + uuid.NewString()
-		model := firstNonEmpty(body.Model, "m365-copilot")
+		model := requestedModel
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "stream unsupported")
@@ -2792,14 +2800,14 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			// with a real HTTP status. Returning 200 with an empty body here
 			// makes clients treat a failed turn as a successful empty answer.
 			if !sw.isCommitted() {
-				if notice, ok := modelEntitlementNotice(err); ok {
+				if notice, ok := modelEntitlementMessage(err, requestedModel); ok {
 					writeOpenAIErrorCode(w, http.StatusForbidden, "upstream_error", modelNotEntitledCode, notice)
 					return
 				}
 				writeOpenAIError(w, upstreamStatus(err), streamErrorCode(err), msg)
 				return
 			}
-			_ = sseRaw(r.Context(), w, flusher, sseUpstreamError(r, flusher, err))
+			_ = sseRaw(r.Context(), w, flusher, sseUpstreamError(r, flusher, err, requestedModel))
 			_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
 			return
 		}
@@ -3043,7 +3051,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return
 		}
 		id := "chatcmpl-" + uuid.NewString()
-		model := firstNonEmpty(body.Model, "m365-copilot")
+		model := requestedModel
 		firstDelta := true
 		sw2 := newSSEWriter(w, flusher)
 		writeChunk := func(delta map[string]any) error {
@@ -3215,14 +3223,14 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			}
 			msg = sanitizePublicInternalText(msg)
 			if !sw2.isCommitted() {
-				if notice, ok := modelEntitlementNotice(err); ok {
+				if notice, ok := modelEntitlementMessage(err, requestedModel); ok {
 					writeOpenAIErrorCode(w, http.StatusForbidden, "upstream_error", modelNotEntitledCode, notice)
 					return
 				}
 				writeOpenAIError(w, upstreamStatus(err), streamErrorCode(err), msg)
 				return
 			}
-			_ = sseRaw(r.Context(), w, flusher, sseUpstreamError(r, flusher, err))
+			_ = sseRaw(r.Context(), w, flusher, sseUpstreamError(r, flusher, err, requestedModel))
 		}
 		pt := EstimateTokens(prompt)
 		ct := EstimateTokens(res.Text)
@@ -3352,7 +3360,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			s.writeFailoverExhausted(w, []string{acc.ID})
 			return
 		}
-		writeUpstreamErrorWithAccount(w, err, acc.ID)
+		writeUpstreamErrorWithAccountForModel(w, err, acc.ID, requestedModel)
 		return
 	}
 	s.accountPool.MarkSuccess(acc.ID)

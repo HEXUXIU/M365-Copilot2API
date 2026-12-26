@@ -89,11 +89,15 @@ func envInt(name string, fallback int) int {
 	}
 	return fallback
 }
+func normalizeLogLevel(level string) string {
+	return strings.ToLower(strings.TrimSpace(level))
+}
+
 func defaultRuntimeSettings() runtimeSettings {
 	return runtimeSettings{
 		MaxToolCallsPerTurn: envInt("M365_MAX_TOOL_CALLS_PER_TURN", 32), MaxToolRounds: envInt("M365_MAX_TOOL_ROUNDS", 512),
 		ContextWindow: envInt("M365_CONTEXT_WINDOW", 128000), MaxOutputTokens: envInt("M365_MAX_OUTPUT_TOKENS", 16384),
-		ChatTimeoutSeconds: envInt("M365_CHAT_TIMEOUT_SECONDS", 120), FirstTokenTimeoutSeconds: envInt("M365_FIRST_TOKEN_TIMEOUT_SECONDS", 40), ImageTimeoutSeconds: envInt("M365_IMAGE_TIMEOUT_SECONDS", 150), LogLevel: firstNonEmptySetting(os.Getenv("M365_LOG_LEVEL"), "info"),
+		ChatTimeoutSeconds: envInt("M365_CHAT_TIMEOUT_SECONDS", 120), FirstTokenTimeoutSeconds: envInt("M365_FIRST_TOKEN_TIMEOUT_SECONDS", 40), ImageTimeoutSeconds: envInt("M365_IMAGE_TIMEOUT_SECONDS", 150), LogLevel: normalizeLogLevel(firstNonEmptySetting(os.Getenv("M365_LOG_LEVEL"), "info")),
 		DebugLogPath: os.Getenv("M365_DEBUG_LOG"), ListenAddress: os.Getenv("M365_LISTEN"), ConfigPath: os.Getenv("M365_CONFIG"),
 		TokenCachePath: os.Getenv("M365_TOKEN_CACHE"), SessionCachePath: os.Getenv("M365_SESSION_CACHE"), OutboundProxy: os.Getenv(outbound.EnvProxy), ClientID: os.Getenv("M365_CLIENT_ID"),
 		Authority: os.Getenv("M365_AUTHORITY"), RedirectURI: os.Getenv("M365_REDIRECT_URI"), Scope: os.Getenv("M365_SCOPE"),
@@ -133,6 +137,11 @@ var openSettingsStore = sync.OnceValue(func() *settingsStore {
 	} else if !os.IsNotExist(e) {
 		log.Printf("[settings] path=%s read_error=%v", s.path, e)
 	}
+	if strings.TrimSpace(s.v.LogLevel) == "" {
+		s.v.LogLevel = defaultRuntimeSettings().LogLevel
+	}
+	s.v.LogLevel = normalizeLogLevel(s.v.LogLevel)
+	setLogLevel(s.v.LogLevel)
 	log.Printf("[settings] path=%s toolPlanningMode=%q", s.path, s.v.ToolPlanningMode)
 	if e := validateSettings(s.v); e != nil {
 		log.Printf("[settings] invalid persisted settings: %v", e)
@@ -171,7 +180,9 @@ func validateSettings(v runtimeSettings) error {
 	if v.ImageTimeoutSeconds < 5 || v.ImageTimeoutSeconds > 3600 {
 		return fmt.Errorf("图片超时必须为 5-3600 秒")
 	}
-	if v.LogLevel != "silent" && v.LogLevel != "error" && v.LogLevel != "warn" && v.LogLevel != "info" && v.LogLevel != "debug" {
+	switch normalizeLogLevel(v.LogLevel) {
+	case "silent", "error", "warn", "info", "debug":
+	default:
 		return fmt.Errorf("日志等级必须为 silent、error、warn、info 或 debug")
 	}
 	if err := outbound.ValidateProxyURL(v.OutboundProxy); err != nil {
@@ -230,6 +241,7 @@ func validateSettings(v runtimeSettings) error {
 }
 func (s *settingsStore) get() runtimeSettings { s.mu.RLock(); defer s.mu.RUnlock(); return s.v }
 func (s *settingsStore) save(v runtimeSettings) error {
+	v.LogLevel = normalizeLogLevel(v.LogLevel)
 	if e := validateSettings(v); e != nil {
 		return e
 	}
@@ -243,6 +255,7 @@ func (s *settingsStore) save(v runtimeSettings) error {
 	s.mu.Lock()
 	s.v = v
 	s.mu.Unlock()
+	setLogLevel(v.LogLevel)
 	return nil
 }
 func (s *Server) adminSettings(w http.ResponseWriter, r *http.Request) {

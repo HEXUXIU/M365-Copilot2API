@@ -296,6 +296,9 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 		if failMsg == "" {
 			failMsg = "the requested model is not available for this account's license"
 		}
+		if model != "" && !strings.Contains(failMsg, fmt.Sprintf("model %q", model)) {
+			failMsg = fmt.Sprintf("model %q: %s", model, failMsg)
+		}
 		emit("response.failed", map[string]any{
 			"type": "response.failed",
 			"response": map[string]any{

@@ -94,7 +94,7 @@ func newEntitlementTestServer(t *testing.T, notice string) *Server {
 	}
 }
 
-func assertEntitlementErrorBody(t *testing.T, body string) {
+func assertEntitlementErrorBody(t *testing.T, body string, wantModel ...string) {
 	t.Helper()
 	var parsed struct {
 		Error struct {
@@ -111,6 +111,9 @@ func assertEntitlementErrorBody(t *testing.T, body string) {
 	if !strings.Contains(parsed.Error.Message, "requires a Premium license") {
 		t.Fatalf("message does not preserve upstream notice: %q", parsed.Error.Message)
 	}
+	if len(wantModel) > 0 && wantModel[0] != "" && !strings.Contains(parsed.Error.Message, `model "`+wantModel[0]+`"`) {
+		t.Fatalf("message does not name model %q: %q", wantModel[0], parsed.Error.Message)
+	}
 }
 
 func TestOpenAIChatNonStreamReturnsModelNotEntitled(t *testing.T) {
@@ -123,7 +126,7 @@ func TestOpenAIChatNonStreamReturnsModelNotEntitled(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 (body %s)", w.Code, w.Body.String())
 	}
-	assertEntitlementErrorBody(t, w.Body.String())
+	assertEntitlementErrorBody(t, w.Body.String(), "gpt-5.5")
 }
 
 func TestOpenAIChatStreamReturnsModelNotEntitled(t *testing.T) {
@@ -136,7 +139,7 @@ func TestOpenAIChatStreamReturnsModelNotEntitled(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 (body %s)", w.Code, w.Body.String())
 	}
-	assertEntitlementErrorBody(t, w.Body.String())
+	assertEntitlementErrorBody(t, w.Body.String(), "gpt-5.5")
 }
 
 func TestAnthropicMessagesReturnsModelNotEntitled(t *testing.T) {
@@ -149,11 +152,18 @@ func TestAnthropicMessagesReturnsModelNotEntitled(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 (body %s)", w.Code, w.Body.String())
 	}
-	if !strings.Contains(w.Body.String(), `"code":"`+modelNotEntitledCode+`"`) {
-		t.Fatalf("body missing entitlement code: %s", w.Body.String())
+	body := w.Body.String()
+	if !strings.Contains(body, `"code":"`+modelNotEntitledCode+`"`) {
+		t.Fatalf("body missing entitlement code: %s", body)
 	}
-	if !strings.Contains(w.Body.String(), "requires a Premium license") {
-		t.Fatalf("body does not preserve upstream notice: %s", w.Body.String())
+	if !strings.Contains(body, "requires a Premium license") {
+		t.Fatalf("body does not preserve upstream notice: %s", body)
+	}
+	if !strings.Contains(body, `"type":"permission_error"`) {
+		t.Fatalf("anthropic error type is not permission_error: %s", body)
+	}
+	if !strings.Contains(body, `model \"claude-sonnet\"`) {
+		t.Fatalf("body does not name the requested model: %s", body)
 	}
 }
 
@@ -167,7 +177,7 @@ func TestResponsesReturnsModelNotEntitled(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 (body %s)", w.Code, w.Body.String())
 	}
-	assertEntitlementErrorBody(t, w.Body.String())
+	assertEntitlementErrorBody(t, w.Body.String(), "gpt-5.5")
 }
 
 func TestResponsesStreamReturnsModelNotEntitled(t *testing.T) {
@@ -178,7 +188,7 @@ func TestResponsesStreamReturnsModelNotEntitled(t *testing.T) {
 	s.responses(w, r)
 
 	body := w.Body.String()
-	for _, want := range []string{"event: response.failed", `"code":"` + modelNotEntitledCode + `"`, "requires a Premium license"} {
+	for _, want := range []string{"event: response.failed", `"code":"` + modelNotEntitledCode + `"`, "requires a Premium license", `model \"gpt-5.5\"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("stream missing %q: %s", want, body)
 		}

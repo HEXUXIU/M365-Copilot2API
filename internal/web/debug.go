@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -44,8 +46,11 @@ type debugStore struct {
 
 	writerOnce sync.Once
 	closeOnce  sync.Once
+	queueMu    sync.Mutex
 	queue      chan []byte
 	done       chan struct{}
+	closed     bool
+	dropped    atomic.Uint64
 }
 
 func openDebugStore() *debugStore {
@@ -105,7 +110,7 @@ func debugLevel(status int) string {
 	return "info"
 }
 func debugLevelRank(level string) int {
-	switch level {
+	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "debug":
 		return 0
 	case "info":
@@ -119,6 +124,26 @@ func debugLevelRank(level string) int {
 	}
 	return 1
 }
+
+// currentLogLevelRank reports the runtime level. It is initialized from the
+// environment but updated whenever the admin UI saves settings, so the level is
+// no longer frozen at process start.
+func currentLogLevelRank() int {
+	logLevelMu.RLock()
+	defer logLevelMu.RUnlock()
+	return configuredLogLevel
+}
+
+func setLogLevelRank(rank int) {
+	logLevelMu.Lock()
+	configuredLogLevel = rank
+	logLevelMu.Unlock()
+}
+
+func setLogLevel(level string) {
+	setLogLevelRank(debugLevelRank(level))
+}
+
 const (
 	maxDebugRecords     = 500
 	maxDebugStoreBytes  = 32 << 20
@@ -128,8 +153,8 @@ const (
 )
 
 func (d *debugStore) add(r debugRecord) {
-	configured := currentSettings().LogLevel
-	if configured == "silent" || debugLevelRank(r.Level) < debugLevelRank(configured) {
+	configured := currentLogLevelRank()
+	if configured >= debugLevelRank("silent") || debugLevelRank(r.Level) < configured {
 		return
 	}
 	d.appendRecord(r)
@@ -167,9 +192,18 @@ func (d *debugStore) enqueue(line []byte) {
 		d.done = make(chan struct{})
 		go d.writeLoop(d.queue)
 	})
+	d.queueMu.Lock()
+	defer d.queueMu.Unlock()
+	if d.closed {
+		return
+	}
 	select {
 	case d.queue <- line:
 	default:
+		n := d.dropped.Add(1)
+		if n == 1 || n%1000 == 0 {
+			log.Printf("[debug-log] writer queue full; dropped=%d lines", n)
+		}
 	}
 }
 
@@ -222,9 +256,16 @@ func (d *debugStore) close() {
 		go d.writeLoop(d.queue)
 	})
 	d.closeOnce.Do(func() {
+		d.queueMu.Lock()
+		d.closed = true
 		close(d.queue)
+		d.queueMu.Unlock()
 		<-d.done
 	})
+}
+
+func (d *debugStore) droppedCount() uint64 {
+	return d.dropped.Load()
 }
 
 func (d *debugStore) list() []debugRecord {
@@ -301,8 +342,7 @@ func (s *Server) debugMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		logLevel := currentSettings().LogLevel
-		if logLevel == "silent" || debugLevelRank(logLevel) > debugLevelRank("debug") {
+		if currentLogLevelRank() > debugLevelRank("debug") {
 			next.ServeHTTP(w, r)
 			return
 		}

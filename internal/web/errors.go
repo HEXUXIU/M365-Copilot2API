@@ -29,6 +29,20 @@ func modelEntitlementNotice(err error) (string, bool) {
 	return "", false
 }
 
+// modelEntitlementMessage keeps the upstream notice but names the model the
+// caller asked for, so a 403 is actionable from the response alone.
+func modelEntitlementMessage(err error, model string) (string, bool) {
+	notice, ok := modelEntitlementNotice(err)
+	if !ok {
+		return "", false
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return notice, true
+	}
+	return fmt.Sprintf("model %q: %s", model, notice), true
+}
+
 func logOAuthError(stage string, err error) {
 	var oauthErr *auth.OAuthError
 	if errors.As(err, &oauthErr) {
@@ -189,12 +203,16 @@ func applyM365Headers(w http.ResponseWriter, err error, accountID string) {
 }
 
 func writeUpstreamErrorWithAccount(w http.ResponseWriter, err error, accountID string) {
+	writeUpstreamErrorWithAccountForModel(w, err, accountID, "")
+}
+
+func writeUpstreamErrorWithAccountForModel(w http.ResponseWriter, err error, accountID, model string) {
 	applyM365Headers(w, err, accountID)
 	if retry := RetryAfterSeconds(err); retry > 0 {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 	}
 	status := upstreamStatus(err)
-	if notice, ok := modelEntitlementNotice(err); ok {
+	if notice, ok := modelEntitlementMessage(err, model); ok {
 		writeOpenAIErrorCode(w, http.StatusForbidden, "upstream_error", modelNotEntitledCode, notice)
 		return
 	}
@@ -276,12 +294,16 @@ func ClassifyErrorCode(code string) ErrorCategory {
 // writeUpstreamError renders a failed upstream call as an HTTP response,
 // surfacing the Retry-After hint for rate limits so clients can back off.
 func writeUpstreamError(w http.ResponseWriter, err error) {
+	writeUpstreamErrorForModel(w, err, "")
+}
+
+func writeUpstreamErrorForModel(w http.ResponseWriter, err error, model string) {
 	applyM365Headers(w, err, "")
 	if retry := RetryAfterSeconds(err); retry > 0 {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 	}
 	status := upstreamStatus(err)
-	if notice, ok := modelEntitlementNotice(err); ok {
+	if notice, ok := modelEntitlementMessage(err, model); ok {
 		writeOpenAIErrorCode(w, http.StatusForbidden, "upstream_error", modelNotEntitledCode, notice)
 		return
 	}

@@ -62,7 +62,11 @@ func openAIErrorCode(raw []byte) string {
 func writeAnthropicUpstreamError(w http.ResponseWriter, status int, raw []byte) {
 	msg := errorMessage(raw, "upstream protocol error")
 	if code := openAIErrorCode(raw); code != "" {
-		writeAnthropicErrorCode(w, status, "api_error", code, msg)
+		typ := "api_error"
+		if status == http.StatusForbidden && code == modelNotEntitledCode {
+			typ = "permission_error"
+		}
+		writeAnthropicErrorCode(w, status, typ, code, msg)
 		return
 	}
 	writeAnthropicError(w, status, "api_error", msg)

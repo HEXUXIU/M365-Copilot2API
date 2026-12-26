@@ -92,6 +92,31 @@ func TestDebugStoreAddDoesNotBlockWhenQueueFull(t *testing.T) {
 	}
 }
 
+func TestDebugStoreEnqueueAfterCloseDoesNotPanic(t *testing.T) {
+	d := newTestDebugStore(t)
+	d.appendRecord(debugRecord{ID: "dbg_before_close", Level: "error", Status: 500})
+	d.close()
+	// These used to panic with "send on closed channel".
+	d.appendRecord(debugRecord{ID: "dbg_after_close", Level: "error", Status: 500})
+	d.enqueue([]byte("late\n"))
+}
+
+func TestDebugStoreCountsDroppedLines(t *testing.T) {
+	d := newTestDebugStore(t)
+	d.enqueue([]byte("warm\n"))
+	full := make(chan []byte, 1)
+	full <- []byte("stuck\n")
+	d.queueMu.Lock()
+	d.queue = full
+	d.queueMu.Unlock()
+	for i := 0; i < 3; i++ {
+		d.enqueue([]byte("drop\n"))
+	}
+	if got := d.droppedCount(); got != 3 {
+		t.Fatalf("dropped count = %d, want 3", got)
+	}
+}
+
 func TestDebugStorePersistsAsynchronously(t *testing.T) {
 	d := newTestDebugStore(t)
 	d.appendRecord(debugRecord{ID: "dbg_async", Level: "error", Status: 500})

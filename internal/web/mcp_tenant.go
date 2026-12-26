@@ -17,38 +17,141 @@ import (
 // loses its tenant mid-way, short enough that abandoned tokens do not pile up.
 var mcpTenantTokenTTL = 6 * time.Hour
 
+// maxMCPTenantTokens caps the token table by tenant. Each tenant reuses a
+// single token, so the table size is the number of tenants that have sent tools
+// since their token last expired. The least-recently-used entry is evicted when
+// the cap is exceeded.
+var maxMCPTenantTokens = 10000
+
+// mcpTenantTokenSweepInterval is how often a full-table expiry sweep may run.
+// Issuing a token must not walk the table on every request, and individual
+// lookups already reject their own expired entry.
+var mcpTenantTokenSweepInterval = 10 * time.Minute
+
 type mcpTenantToken struct {
-	tenant  string
-	expires time.Time
+	tenant   string
+	expires  time.Time
+	lastUsed time.Time
 }
 
-var mcpTenantTokens = struct {
-	mu sync.Mutex
-	m  map[string]mcpTenantToken
-}{m: map[string]mcpTenantToken{}}
+type mcpTenantTokenStore struct {
+	mu        sync.Mutex
+	m         map[string]mcpTenantToken
+	byTenant  map[string]string
+	lastSweep time.Time
+}
 
-// issueMCPTenantToken mints an unguessable token that maps back to tenant, so
-// the upstream MCP callback (which carries no API key) can still be resolved to
+var mcpTenantTokens = newMCPTenantTokenStore()
+
+func newMCPTenantTokenStore() *mcpTenantTokenStore {
+	return &mcpTenantTokenStore{
+		m:        map[string]mcpTenantToken{},
+		byTenant: map[string]string{},
+	}
+}
+
+func newMCPTenantToken() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func (s *mcpTenantTokenStore) deleteLocked(token string) {
+	v, ok := s.m[token]
+	if !ok {
+		return
+	}
+	delete(s.m, token)
+	if s.byTenant[v.tenant] == token {
+		delete(s.byTenant, v.tenant)
+	}
+}
+
+// sweepExpiredLocked removes entries that have outlived their sliding window.
+// It runs only on the timed cadence or when capacity is exhausted, never on
+// every issuance.
+func (s *mcpTenantTokenStore) sweepExpiredLocked(now time.Time) {
+	for token, v := range s.m {
+		if now.After(v.expires) {
+			s.deleteLocked(token)
+		}
+	}
+}
+
+func (s *mcpTenantTokenStore) maybeSweepLocked(now time.Time) {
+	if s.lastSweep.IsZero() {
+		s.lastSweep = now
+		return
+	}
+	if now.Sub(s.lastSweep) < mcpTenantTokenSweepInterval {
+		return
+	}
+	s.lastSweep = now
+	s.sweepExpiredLocked(now)
+}
+
+// evictOverCapacityLocked keeps the table below maxMCPTenantTokens by dropping
+// the least-recently-used token. Expired entries are cheap to remove first.
+func (s *mcpTenantTokenStore) evictOverCapacityLocked(now time.Time) {
+	if maxMCPTenantTokens <= 0 || len(s.m) < maxMCPTenantTokens {
+		return
+	}
+	s.sweepExpiredLocked(now)
+	for len(s.m) >= maxMCPTenantTokens {
+		oldestToken := ""
+		var oldestUsed time.Time
+		for token, v := range s.m {
+			if oldestToken == "" || v.lastUsed.Before(oldestUsed) {
+				oldestToken = token
+				oldestUsed = v.lastUsed
+			}
+		}
+		if oldestToken == "" {
+			return
+		}
+		s.deleteLocked(oldestToken)
+	}
+}
+
+// issueMCPTenantToken returns the tenant's existing token when it is still
+// valid, otherwise it mints a fresh unguessable token that maps back to tenant.
+// The upstream MCP callback (which carries no API key) uses this token to resolve
 // the tenant that declared the tools. Returns "" when there is no tenant.
 func issueMCPTenantToken(tenant string) string {
 	if tenant == "" {
 		return ""
 	}
-	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		return ""
-	}
-	token := hex.EncodeToString(buf)
 	now := time.Now()
 	mcpTenantTokens.mu.Lock()
 	defer mcpTenantTokens.mu.Unlock()
-	for k, v := range mcpTenantTokens.m {
-		if now.After(v.expires) {
-			delete(mcpTenantTokens.m, k)
+
+	if token, ok := mcpTenantTokens.byTenant[tenant]; ok {
+		if v, ok := mcpTenantTokens.m[token]; ok && now.Before(v.expires) {
+			v.expires = now.Add(mcpTenantTokenTTL)
+			v.lastUsed = now
+			mcpTenantTokens.m[token] = v
+			return token
 		}
+		mcpTenantTokens.deleteLocked(token)
+		delete(mcpTenantTokens.byTenant, tenant)
 	}
-	mcpTenantTokens.m[token] = mcpTenantToken{tenant: tenant, expires: now.Add(mcpTenantTokenTTL)}
-	return token
+
+	mcpTenantTokens.maybeSweepLocked(now)
+	mcpTenantTokens.evictOverCapacityLocked(now)
+	for {
+		token, err := newMCPTenantToken()
+		if err != nil {
+			return ""
+		}
+		if _, exists := mcpTenantTokens.m[token]; exists {
+			continue
+		}
+		mcpTenantTokens.m[token] = mcpTenantToken{tenant: tenant, expires: now.Add(mcpTenantTokenTTL), lastUsed: now}
+		mcpTenantTokens.byTenant[tenant] = token
+		return token
+	}
 }
 
 func lookupMCPTenantToken(token string) (string, bool) {
@@ -63,10 +166,11 @@ func lookupMCPTenantToken(token string) (string, bool) {
 		return "", false
 	}
 	if now.After(v.expires) {
-		delete(mcpTenantTokens.m, token)
+		mcpTenantTokens.deleteLocked(token)
 		return "", false
 	}
 	v.expires = now.Add(mcpTenantTokenTTL)
+	v.lastUsed = now
 	mcpTenantTokens.m[token] = v
 	return v.tenant, true
 }

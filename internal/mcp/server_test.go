@@ -2,7 +2,9 @@ package mcp
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -200,7 +202,10 @@ func TestToolRegistryConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(2)
-		go func() { defer wg.Done(); GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "read_file"}}) }()
+		go func() {
+			defer wg.Done()
+			GlobalToolRegistry.MergeToolsForTenant("tenant-a", []Tool{{Name: "read_file"}})
+		}()
 		go func() { defer wg.Done(); GlobalToolRegistry.ListToolsForTenant("tenant-a") }()
 	}
 	wg.Wait()
@@ -209,11 +214,74 @@ func TestToolRegistryConcurrentAccess(t *testing.T) {
 	}
 }
 
+func TestResolveToolsDoesNotFallBackToUnscoped(t *testing.T) {
+	withCleanRegistry(t)
+	GlobalToolRegistry.MergeTools([]Tool{{Name: "global_tool"}})
+	if got := GlobalToolRegistry.resolveTools("tenant-missing"); len(got) != 0 {
+		t.Fatalf("missing tenant inherited the unscoped bucket: %v", toolNames(got))
+	}
+}
+
+func TestNewSessionIDIsUnpredictable(t *testing.T) {
+	seen := make(map[string]bool, 64)
+	for i := 0; i < 64; i++ {
+		id := newSessionID()
+		if !strings.HasPrefix(id, "mcp-") || len(id) < 36 {
+			t.Fatalf("session id too short or malformed: %q", id)
+		}
+		if seen[id] {
+			t.Fatalf("duplicate session id: %q", id)
+		}
+		seen[id] = true
+	}
+}
+
+func TestHandleMessageRejectsUnauthorizedSession(t *testing.T) {
+	prevValidator := APIKeyValidator
+	APIKeyValidator = nil
+	t.Cleanup(func() { APIKeyValidator = prevValidator })
+
+	id := GlobalRegistry.RegisterSessionForTenantToken("tenant-a", "right-token", nil)
+	if id == "" {
+		t.Fatal("no session registered")
+	}
+	defer GlobalRegistry.UnregisterSession(id)
+
+	for _, target := range []string{
+		"/v1/mcp/message?sessionId=" + id,
+		"/v1/mcp/message?sessionId=" + id + "&mcp_token=wrong-token",
+	} {
+		rec := httptest.NewRecorder()
+		HandleMessage(rec, httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s status=%d, want 403", target, rec.Code)
+		}
+	}
+}
+
+func TestHandleMessageAcceptsMatchingToken(t *testing.T) {
+	prevValidator := APIKeyValidator
+	APIKeyValidator = nil
+	t.Cleanup(func() { APIKeyValidator = prevValidator })
+
+	id := GlobalRegistry.RegisterSessionForTenantToken("tenant-a", "right-token", nil)
+	if id == "" {
+		t.Fatal("no session registered")
+	}
+	defer GlobalRegistry.UnregisterSession(id)
+
+	rec := httptest.NewRecorder()
+	HandleMessage(rec, httptest.NewRequest(http.MethodPost, "/v1/mcp/message?sessionId="+id+"&mcp_token=right-token", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s, want 202", rec.Code, rec.Body.String())
+	}
+}
+
 func TestToolBucketCapPerTenant(t *testing.T) {
 	withCleanRegistry(t)
 	tools := make([]Tool, 0, maxToolsPerTenant+10)
 	for i := 0; i < maxToolsPerTenant+10; i++ {
-		tools = append(tools, Tool{Name: string(rune('a' + i%26)) + time.Now().Format("150405.000000000")})
+		tools = append(tools, Tool{Name: string(rune('a'+i%26)) + time.Now().Format("150405.000000000")})
 	}
 	GlobalToolRegistry.MergeToolsForTenant("tenant-a", tools)
 	if got := len(GlobalToolRegistry.ListToolsForTenant("tenant-a")); got > maxToolsPerTenant {

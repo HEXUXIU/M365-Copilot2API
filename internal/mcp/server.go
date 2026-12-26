@@ -2,10 +2,14 @@ package mcp
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -110,18 +114,16 @@ func (r *toolRegistry) ListTools() []Tool { return r.list("") }
 // ListToolsForTenant returns only the tools declared by that tenant.
 func (r *toolRegistry) ListToolsForTenant(tenant string) []Tool { return r.list(tenant) }
 
-// resolveTools returns the tenant's own tools, falling back to the unscoped
-// bucket while registration is not yet tenant-aware on the caller side.
+// resolveTools returns only the tenant's own tools. A missing tenant bucket is
+// empty, never a fallback to the unscoped bucket: inheriting it would expose one
+// tenant's tools to another.
 func (r *toolRegistry) resolveTools(tenant string) []Tool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
 	r.sweepLocked(now)
 	b, ok := r.buckets[tenant]
-	if !ok {
-		b = r.buckets[""]
-	}
-	if b == nil {
+	if !ok || b == nil {
 		return nil
 	}
 	b.lastActive = now
@@ -186,11 +188,23 @@ type sessionRegistry struct {
 type session struct {
 	id         string
 	tenant     string
+	authToken  string
 	providerMu sync.RWMutex
 	provider   ToolProvider
 	created    time.Time
 	msgCh      chan json.RawMessage
 	done       chan struct{}
+}
+
+// newSessionID returns an unguessable session identifier. A Unix timestamp would
+// let anyone who learns one ID compute all the others and inject JSON-RPC into
+// somebody else's SSE stream.
+func newSessionID() string {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return ""
+	}
+	return "mcp-" + hex.EncodeToString(buf)
 }
 
 // RegisterSession creates a new MCP session with the given tool provider and returns the session ID.
@@ -201,16 +215,27 @@ func (r *sessionRegistry) RegisterSession(provider ToolProvider) string {
 // RegisterSessionForTenant creates a session bound to a tenant so tools/list
 // only exposes that tenant's tools.
 func (r *sessionRegistry) RegisterSessionForTenant(tenant string, provider ToolProvider) string {
+	return r.RegisterSessionForTenantToken(tenant, "", provider)
+}
+
+// RegisterSessionForTenantToken creates a session that remembers the opaque
+// tenant token presented on the SSE request, so HandleMessage can prove that a
+// caller without an API key is allowed to use this session.
+func (r *sessionRegistry) RegisterSessionForTenantToken(tenant, authToken string, provider ToolProvider) string {
+	id := newSessionID()
+	if id == "" {
+		return ""
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	id := fmt.Sprintf("mcp-%d", time.Now().UnixNano())
 	r.sessions[id] = &session{
-		id:       id,
-		tenant:   tenant,
-		provider: provider,
-		created:  time.Now(),
-		msgCh:    make(chan json.RawMessage, 64),
-		done:     make(chan struct{}),
+		id:        id,
+		tenant:    tenant,
+		authToken: authToken,
+		provider:  provider,
+		created:   time.Now(),
+		msgCh:     make(chan json.RawMessage, 64),
+		done:      make(chan struct{}),
 	}
 	return id
 }
@@ -238,22 +263,42 @@ func HandleSSE(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+
+	// Create a new session before committing the SSE stream, so a random-source
+	// failure is a normal HTTP error instead of a half-open event stream.
+	token := strings.TrimSpace(r.URL.Query().Get("mcp_token"))
+	tenant := tenantFromRequest(r)
+	// A token that resolves to no tenant proves nothing. Remembering it would
+	// let the session be used without any API key just by echoing the garbage.
+	authToken := token
+	if authToken != "" && tenant == "" {
+		authToken = ""
+	}
+	sessionID := GlobalRegistry.RegisterSessionForTenantToken(tenant, authToken, nil)
+	if sessionID == "" {
+		http.Error(w, "could not create session", http.StatusInternalServerError)
+		return
+	}
+	sess := GlobalRegistry.getSession(sessionID)
+	defer GlobalRegistry.UnregisterSession(sessionID)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	// Create a new session
-	sessionID := GlobalRegistry.RegisterSessionForTenant(tenantFromRequest(r), nil)
-	sess := GlobalRegistry.getSession(sessionID)
-	defer GlobalRegistry.UnregisterSession(sessionID)
-
 	absPath := "/v1/mcp/message"
+	scheme := "http"
 	if r.TLS != nil {
-		fmt.Fprintf(w, "event: endpoint\ndata: https://%s%s?sessionId=%s\n\n", r.Host, absPath, sessionID)
-	} else {
-		fmt.Fprintf(w, "event: endpoint\ndata: http://%s%s?sessionId=%s\n\n", r.Host, absPath, sessionID)
+		scheme = "https"
 	}
+	endpoint := fmt.Sprintf("%s://%s%s?sessionId=%s", scheme, r.Host, absPath, url.QueryEscape(sessionID))
+	// The upstream callback carries no API key, so it proves ownership with the
+	// same opaque tenant token that was presented on the SSE request.
+	if authToken != "" {
+		endpoint += "&mcp_token=" + url.QueryEscape(authToken)
+	}
+	fmt.Fprintf(w, "event: endpoint\ndata: %s\n\n", endpoint)
 	flusher.Flush()
 
 	ctx := r.Context()
@@ -271,6 +316,27 @@ func HandleSSE(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// authorizeSession proves that the caller owns the session. Upstream callbacks
+// carry no API key, so they present the same opaque mcp_token that opened the
+// SSE stream; API clients may instead authenticate with their API key and must
+// resolve to the session's tenant.
+func authorizeSession(r *http.Request, sess *session) bool {
+	if sess == nil {
+		return false
+	}
+	token := strings.TrimSpace(r.URL.Query().Get("mcp_token"))
+	if token != "" && sess.authToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(sess.authToken)) == 1 {
+		return true
+	}
+	if APIKeyValidator != nil && APIKeyValidator(r) {
+		if TenantResolver == nil {
+			return false
+		}
+		return strings.TrimSpace(TenantResolver(r)) == sess.tenant
+	}
+	return false
 }
 
 // HandleMessage handles MCP JSON-RPC messages. Mount at /v1/mcp/message.
@@ -291,6 +357,11 @@ func HandleMessage(w http.ResponseWriter, r *http.Request) {
 	sess := GlobalRegistry.getSession(sessionID)
 	if sess == nil {
 		json.NewEncoder(w).Encode(newRPCError(nil, -32000, "session not found"))
+		return
+	}
+	if !authorizeSession(r, sess) {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(newRPCError(nil, -32001, "not authorized for this session"))
 		return
 	}
 

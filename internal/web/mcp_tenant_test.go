@@ -155,16 +155,72 @@ func sseToolsList(t *testing.T, srv *httptest.Server, sseURL string) []string {
 	}
 }
 
+// sseMessageStatus opens an SSE stream and reports the status of the JSON-RPC
+// message that the upstream callback would post to the advertised endpoint.
+func sseMessageStatus(t *testing.T, srv *httptest.Server, sseURL string) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sseURL, nil)
+	if err != nil {
+		t.Fatalf("build sse request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("open sse: %v", err)
+	}
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	var endpoint string
+	for endpoint == "" {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read endpoint event: %v", err)
+		}
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "data: ") {
+			endpoint = strings.TrimPrefix(line, "data: ")
+		}
+	}
+	post, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil {
+		t.Fatalf("build message request: %v", err)
+	}
+	postResp, err := http.DefaultClient.Do(post)
+	if err != nil {
+		t.Fatalf("post tools/list: %v", err)
+	}
+	defer postResp.Body.Close()
+	return postResp.StatusCode
+}
+
 func withCleanTenantTokens(t *testing.T, ttl time.Duration) {
 	t.Helper()
 	prevTTL := mcpTenantTokenTTL
-	prev := mcpTenantTokens.m
 	mcpTenantTokenTTL = ttl
+	mcpTenantTokens.mu.Lock()
+	prev := mcpTenantTokens.m
+	prevByTenant := mcpTenantTokens.byTenant
+	prevSweep := mcpTenantTokens.lastSweep
 	mcpTenantTokens.m = map[string]mcpTenantToken{}
+	mcpTenantTokens.byTenant = map[string]string{}
+	mcpTenantTokens.lastSweep = time.Time{}
+	mcpTenantTokens.mu.Unlock()
 	t.Cleanup(func() {
 		mcpTenantTokenTTL = prevTTL
+		mcpTenantTokens.mu.Lock()
 		mcpTenantTokens.m = prev
+		mcpTenantTokens.byTenant = prevByTenant
+		mcpTenantTokens.lastSweep = prevSweep
+		mcpTenantTokens.mu.Unlock()
 	})
+}
+
+func withTenantTokenCapacity(t *testing.T, capacity int) {
+	t.Helper()
+	prev := maxMCPTenantTokens
+	maxMCPTenantTokens = capacity
+	t.Cleanup(func() { maxMCPTenantTokens = prev })
 }
 
 func TestMCPTenantTokenRefreshedOnUse(t *testing.T) {
@@ -211,6 +267,62 @@ func TestMCPTenantTokenConcurrentUse(t *testing.T) {
 	}
 }
 
+func TestMCPTenantTokenReusedPerTenant(t *testing.T) {
+	withCleanTenantTokens(t, time.Hour)
+	first := issueMCPTenantToken("tenant-a")
+	second := issueMCPTenantToken("tenant-a")
+	if first == "" {
+		t.Fatal("no token issued")
+	}
+	if first != second {
+		t.Fatalf("same tenant got two tokens: %q vs %q", first, second)
+	}
+	other := issueMCPTenantToken("tenant-b")
+	if other == "" || other == first {
+		t.Fatalf("different tenant did not get its own token: %q vs %q", first, other)
+	}
+}
+
+func TestMCPTenantTokenIsLongEnough(t *testing.T) {
+	withCleanTenantTokens(t, time.Hour)
+	token := issueMCPTenantToken("tenant-a")
+	if len(token) < 64 {
+		t.Fatalf("token too short: %d bytes (%q)", len(token), token)
+	}
+}
+
+func TestMCPTenantTokenEvictsLeastRecentlyUsed(t *testing.T) {
+	withCleanTenantTokens(t, time.Hour)
+	withTenantTokenCapacity(t, 2)
+	a := issueMCPTenantToken("tenant-a")
+	b := issueMCPTenantToken("tenant-b")
+	if a == "" || b == "" {
+		t.Fatal("no token issued")
+	}
+	// Make b unambiguously the least recently used even if the clock has coarse
+	// resolution, then refresh a so only b is evictable.
+	mcpTenantTokens.mu.Lock()
+	v := mcpTenantTokens.m[b]
+	v.lastUsed = time.Now().Add(-time.Minute)
+	mcpTenantTokens.m[b] = v
+	mcpTenantTokens.mu.Unlock()
+	if _, ok := lookupMCPTenantToken(a); !ok {
+		t.Fatal("tenant-a token missing before eviction")
+	}
+	c := issueMCPTenantToken("tenant-c")
+	if c == "" {
+		t.Fatal("no token issued for tenant-c")
+	}
+	if tenant, ok := lookupMCPTenantToken(b); ok || tenant != "" {
+		t.Fatalf("least-recently-used token survived eviction: ok=%v tenant=%q", ok, tenant)
+	}
+	for _, tc := range []struct{ token, tenant string }{{a, "tenant-a"}, {c, "tenant-c"}} {
+		if tenant, ok := lookupMCPTenantToken(tc.token); !ok || tenant != tc.tenant {
+			t.Fatalf("token for %s lost after eviction: ok=%v tenant=%q", tc.tenant, ok, tenant)
+		}
+	}
+}
+
 func TestMCPToolsListIsolatedPerTenant(t *testing.T) {
 	srv := newMCPGateway(t)
 	declareTools(t, "key-a", "read_file", "write_file")
@@ -245,7 +357,8 @@ func TestMCPSSEToolsListIsolatedPerTenant(t *testing.T) {
 }
 
 // The SSE callback carries no API key, so a missing or unknown token must not
-// resolve to some other tenant's bucket.
+// resolve to some other tenant's bucket. It must also not be allowed to post
+// JSON-RPC into the session at all.
 func TestMCPSSEWithoutTokenSeesNoTenantTools(t *testing.T) {
 	srv := newMCPGateway(t)
 	declareTools(t, "key-a", "read_file")
@@ -255,8 +368,8 @@ func TestMCPSSEWithoutTokenSeesNoTenantTools(t *testing.T) {
 		srv.URL + "/v1/mcp/sse?mcp_token=deadbeef",
 		srv.URL + "/v1/mcp/sse?tenant=" + tenantFromRequest(mcpKeyRequest("key-a")),
 	} {
-		if got := sseToolsList(t, srv, url); len(got) != 0 {
-			t.Fatalf("unauthenticated sse leaked tools via %s: %v", url, got)
+		if status := sseMessageStatus(t, srv, url); status != http.StatusForbidden {
+			t.Fatalf("unauthenticated sse message via %s status=%d, want 403", url, status)
 		}
 	}
 }

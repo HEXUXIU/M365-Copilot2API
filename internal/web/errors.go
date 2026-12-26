@@ -14,6 +14,21 @@ import (
 
 var ErrOffensiveContent = errors.New("upstream content policy flagged as offensive")
 
+const modelNotEntitledCode = "model_not_entitled"
+
+func modelEntitlementNotice(err error) (string, bool) {
+	var entitlement *chathub.ModelEntitlementError
+	if errors.As(err, &entitlement) {
+		if notice := strings.TrimSpace(entitlement.Notice); notice != "" {
+			return notice, true
+		}
+	}
+	if errors.Is(err, chathub.ErrModelNotEntitled) {
+		return "the requested model is not available for this account's license", true
+	}
+	return "", false
+}
+
 func logOAuthError(stage string, err error) {
 	var oauthErr *auth.OAuthError
 	if errors.As(err, &oauthErr) {
@@ -33,6 +48,9 @@ func upstreamError(err error) string {
 		return "upstream request failed"
 	}
 	log.Printf("upstream request failed: %v", err)
+	if notice, ok := modelEntitlementNotice(err); ok {
+		return notice
+	}
 
 	var dialErr *chathub.DialError
 	if errors.As(err, &dialErr) && dialErr.Kind != "" {
@@ -91,6 +109,9 @@ func upstreamError(err error) string {
 // rate limits stay 429 (with Retry-After when known), auth failures become 401,
 // everything else is 502. Unknown upstream failures must never leak internals.
 func upstreamStatus(err error) int {
+	if errors.Is(err, chathub.ErrModelNotEntitled) {
+		return http.StatusForbidden
+	}
 	if errors.Is(err, chathub.ErrOffensiveContent) {
 		return http.StatusServiceUnavailable
 	}
@@ -173,6 +194,10 @@ func writeUpstreamErrorWithAccount(w http.ResponseWriter, err error, accountID s
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 	}
 	status := upstreamStatus(err)
+	if notice, ok := modelEntitlementNotice(err); ok {
+		writeOpenAIErrorCode(w, http.StatusForbidden, "upstream_error", modelNotEntitledCode, notice)
+		return
+	}
 	if status == http.StatusTooManyRequests {
 		if w.Header().Get("Retry-After") == "" {
 			w.Header().Set("Retry-After", "30")
@@ -256,6 +281,10 @@ func writeUpstreamError(w http.ResponseWriter, err error) {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 	}
 	status := upstreamStatus(err)
+	if notice, ok := modelEntitlementNotice(err); ok {
+		writeOpenAIErrorCode(w, http.StatusForbidden, "upstream_error", modelNotEntitledCode, notice)
+		return
+	}
 	if status == http.StatusTooManyRequests {
 		if w.Header().Get("Retry-After") == "" {
 			w.Header().Set("Retry-After", "30")

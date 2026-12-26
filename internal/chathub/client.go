@@ -34,6 +34,22 @@ var ErrImageLimit = errors.New("upstream image generation daily limit reached")
 
 var ErrOffensiveContent = errors.New("upstream content policy flagged as offensive")
 
+// ErrModelNotEntitled identifies the human-readable notice ChatHub sends when
+// the account's license does not include the requested model. It arrives on the
+// text channel as a normal assistant message, so callers must not treat it as a
+// successful answer.
+var ErrModelNotEntitled = errors.New("upstream model entitlement notice")
+
+// ModelEntitlementError carries the exact upstream notice so the web layer can
+// return it verbatim while still matching ErrModelNotEntitled with errors.Is.
+type ModelEntitlementError struct {
+	Notice string
+}
+
+func (e *ModelEntitlementError) Error() string { return e.Notice }
+
+func (e *ModelEntitlementError) Is(target error) bool { return target == ErrModelNotEntitled }
+
 var ErrFirstTokenTimeout = errors.New("upstream first text token timeout")
 
 var contentPolicyPatterns = []string{
@@ -65,6 +81,96 @@ func IsContentPolicyBlock(text string) bool {
 		}
 	}
 	return false
+}
+
+var entitlementKeywords = []string{
+	"requires a premium license",
+	"requires premium license",
+	"not available with your current license",
+	"isn't available with your current license",
+	"unavailable with your current license",
+	"not available under your current license",
+	"isn't available under your current license",
+	"unavailable under your current license",
+}
+
+var entitlementContinuations = []string{
+	"to use this model",
+	"to use it",
+	"to use",
+	"to access this model",
+	"to access it",
+	"for this model",
+	"for this feature",
+}
+
+var entitlementRetryPhrases = []string{
+	"choose another model and try again",
+	"choose a different model and try again",
+	"select another model and try again",
+	"try again with another model",
+	"try another model",
+	"switch to another model",
+	"switch models",
+	"use another model",
+	"use a different model",
+}
+
+// entitlementNotice reports whether text is a ChatHub license notice rather
+// than an ordinary answer that happens to mention one. It accepts the observed
+// notices and close wording variants, but only when the notice is the whole
+// response: the matched clause may be followed by punctuation, a short
+// "to use this model"-style continuation, and an optional retry instruction.
+// A real answer that quotes the notice or explains it therefore does not match.
+func entitlementNotice(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || len(trimmed) > 300 {
+		return "", false
+	}
+	low := strings.ToLower(trimmed)
+	idx, phrase := -1, ""
+	for _, kw := range entitlementKeywords {
+		if i := strings.Index(low, kw); i >= 0 && (idx < 0 || i < idx) {
+			idx, phrase = i, kw
+		}
+	}
+	if idx < 0 || idx > 40 {
+		return "", false
+	}
+	rest := strings.TrimSpace(trimmed[idx+len(phrase):])
+	rest = strings.TrimLeft(rest, " \t\r\n.,;:!?-—")
+	for {
+		removed := false
+		for _, cont := range entitlementContinuations {
+			if strings.HasPrefix(strings.ToLower(rest), cont) {
+				rest = strings.TrimSpace(rest[len(cont):])
+				rest = strings.TrimLeft(rest, " \t\r\n.,;:!?-—")
+				removed = true
+				break
+			}
+		}
+		if !removed {
+			break
+		}
+	}
+	if rest == "" {
+		return trimmed, true
+	}
+	restLow := strings.ToLower(strings.TrimSpace(rest))
+	restLow = strings.TrimRight(restLow, " \t\r\n.,;:!?")
+	for _, retry := range entitlementRetryPhrases {
+		if restLow == retry || (len(restLow) >= 5 && strings.HasPrefix(retry, restLow)) {
+			return trimmed, true
+		}
+	}
+	return "", false
+}
+
+func entitlementError(text string) error {
+	if notice, ok := entitlementNotice(text); ok {
+		return &ModelEntitlementError{Notice: notice}
+	}
+	return nil
 }
 
 // DialError carries the HTTP status and optional Retry-After from a failed
@@ -429,6 +535,16 @@ type Client struct {
 	Dialer     *websocket.Dialer
 	Pool       *ConnPool
 	Trace      func(map[string]any)
+	// WSBase overrides the production ChatHub websocket endpoint. It is empty
+	// in normal use; tests point it at a local server.
+	WSBase string
+}
+
+func (c *Client) wsBase() string {
+	if c != nil && c.WSBase != "" {
+		return c.WSBase
+	}
+	return wsBase
 }
 
 func NewClient() *Client {
@@ -524,7 +640,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 	}
 	requestID := uuid.NewString()
-	wsURL, err := BuildWSURLWithOptions(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory)
+	wsURL, err := buildWSURLWithOptions(c.wsBase(), acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory)
 	if err != nil {
 		return Result{}, err
 	}
@@ -793,6 +909,11 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 		if imageLimitDetected(snapshot) {
 			return ErrImageLimit
+		}
+		if quickGuard(snapshot) {
+			if err := entitlementError(snapshot); err != nil {
+				return err
+			}
 		}
 		if rateLimited(snapshot) {
 			return ErrRateLimitNotice
@@ -1134,6 +1255,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						if imageLimitDetected(rawResult) {
 							return Result{}, ErrImageLimit
 						}
+						if err := entitlementError(rawResult); err != nil {
+							return Result{}, err
+						}
 						if rateLimited(rawResult) {
 							return Result{}, ErrRateLimitNotice
 						}
@@ -1147,6 +1271,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 							final = msg
 							if imageLimitDetected(final) {
 								return Result{}, ErrImageLimit
+							}
+							if err := entitlementError(final); err != nil {
+								return Result{}, err
 							}
 							if rateLimited(final) {
 								return Result{}, ErrRateLimitNotice
@@ -1175,6 +1302,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				if rateLimited(final) {
 					return Result{}, ErrRateLimitNotice
 				}
+				if err := entitlementError(final); err != nil {
+					return Result{}, err
+				}
 				text, ferr := finalizeText(streamed.String(), final, skippedSnapshots, emitDelta)
 				if ferr != nil {
 					return Result{}, ferr
@@ -1184,6 +1314,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				}
 				if imageLimitDetected(text) {
 					return Result{}, ErrImageLimit
+				}
+				if err := entitlementError(text); err != nil {
+					return Result{}, err
 				}
 				if rateLimited(text) {
 					return Result{}, ErrRateLimitNotice
@@ -1272,6 +1405,10 @@ func BuildWSURL(acc Account, sessionID, conversationID, requestID, licenseType, 
 }
 
 func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory bool) (string, error) {
+	return buildWSURLWithOptions(wsBase, acc, sessionID, conversationID, requestID, licenseType, scenario, disableMemory)
+}
+
+func buildWSURLWithOptions(base string, acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory bool) (string, error) {
 	q := url.Values{}
 	q.Set("chatsessionid", requestID)
 	q.Set("clientrequestid", requestID)
@@ -1302,7 +1439,7 @@ func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, li
 
 	// url.Values encodes quotes; probe used safe='",' so keep quotes unescaped-ish.
 	// Gorilla/url will encode " to %22 which MS accepts.
-	u := fmt.Sprintf("%s/%s@%s?%s", wsBase, acc.OID, acc.TID, q.Encode())
+	u := fmt.Sprintf("%s/%s@%s?%s", base, acc.OID, acc.TID, q.Encode())
 	return u, nil
 }
 

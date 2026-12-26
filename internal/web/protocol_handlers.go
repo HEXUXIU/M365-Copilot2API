@@ -188,16 +188,34 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	calls := map[int]*tcState{}
 	scanner := bufio.NewScanner(pr)
 	scanner.Buffer(make([]byte, 4096), 2<<20)
+	var rawErrBody strings.Builder
+	var streamErrCode, streamErrMsg string
 	for scanner.Scan() {
 		if r.Context().Err() != nil {
 			return
 		}
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+		if !strings.HasPrefix(line, "data: ") {
+			if line != "" {
+				rawErrBody.WriteString(line)
+				rawErrBody.WriteByte('\n')
+			}
+			continue
+		}
+		if line == "data: [DONE]" {
 			continue
 		}
 		var chunk map[string]any
 		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) != nil {
+			continue
+		}
+		if e, ok := chunk["error"].(map[string]any); ok {
+			if c, _ := e["code"].(string); c != "" {
+				streamErrCode = c
+			}
+			if m, _ := e["message"].(string); m != "" {
+				streamErrMsg = m
+			}
 			continue
 		}
 		choices, _ := chunk["choices"].([]any)
@@ -266,6 +284,27 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	<-innerDone
+	failCode, failMsg := streamErrCode, streamErrMsg
+	if failCode == "" && rawErrBody.Len() > 0 {
+		raw := []byte(rawErrBody.String())
+		failCode = openAIErrorCode(raw)
+		if failMsg == "" {
+			failMsg = errorMessage(raw, "")
+		}
+	}
+	if failCode == modelNotEntitledCode {
+		if failMsg == "" {
+			failMsg = "the requested model is not available for this account's license"
+		}
+		emit("response.failed", map[string]any{
+			"type": "response.failed",
+			"response": map[string]any{
+				"id": id, "object": "response", "status": "failed", "model": model,
+				"error": map[string]any{"code": failCode, "message": failMsg},
+			},
+		})
+		return
+	}
 	if scanner.Err() != nil || irw.status >= http.StatusBadRequest {
 		status := irw.status
 		if status == 0 {
@@ -460,7 +499,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	}
 	out, raw, status, err := s.runOpenAIAdapter(r, o)
 	if status >= 400 {
-		writeResponsesError(w, status, "upstream_error", errorMessage(raw, "upstream protocol error"))
+		writeResponsesUpstreamError(w, status, raw)
 		return
 	}
 	if err != nil {
@@ -574,7 +613,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	out, raw, status, err := s.runOpenAIAdapter(r, o)
 	if status >= 400 {
-		writeAnthropicError(w, status, "api_error", errorMessage(raw, "upstream protocol error"))
+		writeAnthropicUpstreamError(w, status, raw)
 		return
 	}
 	if err != nil {

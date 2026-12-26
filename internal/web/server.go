@@ -2792,6 +2792,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			// with a real HTTP status. Returning 200 with an empty body here
 			// makes clients treat a failed turn as a successful empty answer.
 			if !sw.isCommitted() {
+				if notice, ok := modelEntitlementNotice(err); ok {
+					writeOpenAIErrorCode(w, http.StatusForbidden, "upstream_error", modelNotEntitledCode, notice)
+					return
+				}
 				writeOpenAIError(w, upstreamStatus(err), streamErrorCode(err), msg)
 				return
 			}
@@ -3211,6 +3215,10 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			}
 			msg = sanitizePublicInternalText(msg)
 			if !sw2.isCommitted() {
+				if notice, ok := modelEntitlementNotice(err); ok {
+					writeOpenAIErrorCode(w, http.StatusForbidden, "upstream_error", modelNotEntitledCode, notice)
+					return
+				}
 				writeOpenAIError(w, upstreamStatus(err), streamErrorCode(err), msg)
 				return
 			}

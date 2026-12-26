@@ -34,6 +34,7 @@ const (
 	CategoryWSReadTimeout      ErrorCategory = "WS_READ_TIMEOUT"
 	CategoryWSWriteTimeout     ErrorCategory = "WS_WRITE_TIMEOUT"
 	CategoryUpstreamStructured ErrorCategory = "UPSTREAM_STRUCTURED"
+	CategoryModelNotEntitled   ErrorCategory = "MODEL_NOT_ENTITLED"
 	CategoryClientCanceled     ErrorCategory = "CLIENT_CANCELED"
 	CategoryGlobalUnavailable  ErrorCategory = "GLOBAL_UNAVAILABLE"
 	CategoryUnknown            ErrorCategory = "UNKNOWN"
@@ -59,6 +60,9 @@ func ClassifyError(err error) ErrorCategory {
 	}
 	if errors.Is(err, chathub.ErrRateLimitNotice) {
 		return CategoryQuota429
+	}
+	if errors.Is(err, chathub.ErrModelNotEntitled) {
+		return CategoryModelNotEntitled
 	}
 	if errors.Is(err, chathub.ErrEmptyCompletion) || errors.Is(err, chathub.ErrOffensiveContent) || errors.Is(err, chathub.ErrImageLimit) {
 		return CategoryUpstreamStructured
@@ -693,6 +697,11 @@ func (h *accountHealth) MarkFailure(accountID string, err error, window time.Dur
 	cat := ClassifyError(err)
 	GlobalCircuitRecord(err)
 	if cat == CategoryClientCanceled {
+		return
+	}
+	// A license gap is a property of the requested model, not of the account's
+	// health. Cooling the account would block other models it can still use.
+	if cat == CategoryModelNotEntitled {
 		return
 	}
 	h.mu.Lock()

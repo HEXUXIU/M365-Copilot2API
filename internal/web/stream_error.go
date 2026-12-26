@@ -20,6 +20,8 @@ func streamErrorCode(err error) string {
 	switch {
 	case errors.Is(err, chathub.ErrRateLimitNotice):
 		return "rate_limit_exceeded"
+	case errors.Is(err, chathub.ErrModelNotEntitled):
+		return modelNotEntitledCode
 	case errors.Is(err, chathub.ErrOffensiveContent):
 		return "content_policy_violation"
 	case errors.Is(err, chathub.ErrImageLimit):

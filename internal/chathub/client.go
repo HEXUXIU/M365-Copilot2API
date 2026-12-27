@@ -1321,7 +1321,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				if rateLimited(text) {
 					return Result{}, ErrRateLimitNotice
 				}
-				if text == "" {
+				if text == "" && len(imageURLs(events)) == 0 {
 					return Result{}, ErrEmptyCompletion
 				}
 				if offense != "" {

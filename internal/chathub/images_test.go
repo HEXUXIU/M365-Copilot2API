@@ -1,8 +1,10 @@
 package chathub
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"github.com/gorilla/websocket"
 	"strings"
 	"testing"
 )
@@ -177,5 +179,28 @@ func TestIsStdBase64PayloadMatchesDecoder(t *testing.T) {
 		if got := isStdBase64Payload(payload); got != want {
 			t.Fatalf("isStdBase64Payload(%q) = %v, decoder says %v", payload, got, want)
 		}
+	}
+}
+
+func TestChatAcceptsImageOnlyCompletion(t *testing.T) {
+	const imgURL = "https://designerapp.officeapps.live.com/designerapp/document.ashx?path=%2Ftest%2FDallEGeneratedImages%2Fsample.png&speType=Image"
+	srv := newWSTestServer(t, func(conn *websocket.Conn, dial int) {
+		serveAny(conn, nil, func(conn *websocket.Conn) {
+			msg := `{"type":1,"target":"update","arguments":[{"messages":[{"author":"bot","text":"","contentType":"GraphicArt","contentOrigin":"ImageGeneration","contentGenerationProgressList":[{"contentType":"image","ImageReferenceUrls":["` + imgURL + `"]}]}]}]}` + rs +
+				`{"type":2,"item":{"messages":[{"author":"bot","text":""}],"result":{"value":"Success"}}}` + rs +
+				`{"type":3}` + rs
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(msg))
+			drain(conn)
+		})
+	})
+	c := newTestClient(t, srv)
+
+	res, err := c.Chat(context.Background(), testAccount, Request{Text: "Generate an image", Tone: "magic"})
+	if err != nil {
+		t.Fatalf("Chat returned unexpected error for image-only completion: %v", err)
+	}
+	got := res.ImageURLs()
+	if len(got) != 1 || got[0] != imgURL {
+		t.Fatalf("ImageURLs() = %v, want [%s]", got, imgURL)
 	}
 }

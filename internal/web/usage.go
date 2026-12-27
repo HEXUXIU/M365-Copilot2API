@@ -126,7 +126,22 @@ func (s *usageLog) trim() {
 	}
 }
 
+func maskAPIKeyPrefix(key string) string {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return ""
+	}
+	if strings.HasSuffix(k, "...") && len(k) <= 16 {
+		return k
+	}
+	if len(k) <= 8 {
+		return k[:1] + "***"
+	}
+	return k[:8] + "..."
+}
+
 func (s *usageLog) record(rec UsageRecord) {
+	rec.APIKeyPrefix = maskAPIKeyPrefix(rec.APIKeyPrefix)
 	s.mu.Lock()
 	s.records = append(s.records, rec)
 	s.trim()

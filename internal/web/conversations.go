@@ -293,31 +293,51 @@ func (s *Server) handleM365Cleanup(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	if m365CloudClient == nil {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "m365_not_configured", "M365 cloud client not configured. Please add an M365 account first via PKCE authorization.")
-		return
-	}
 	var body struct {
-		MaxAgeHours int `json:"max_age_hours"`
-		KeepN       int `json:"keep_n"`
+		MaxAgeHours *int `json:"max_age_hours"`
+		KeepN       *int `json:"keep_n"`
 	}
-	json.NewDecoder(r.Body).Decode(&body)
+	_ = json.NewDecoder(r.Body).Decode(&body)
 
-	maxAge := time.Duration(body.MaxAgeHours) * time.Hour
-	if maxAge <= 0 {
-		maxAge = 24 * time.Hour
-	}
-	keepN := body.KeepN
-	if keepN <= 0 {
-		keepN = 5
+	cleanAll := body.MaxAgeHours == nil && body.KeepN == nil
+	maxAge := time.Duration(0)
+	keepN := 0
+	if !cleanAll {
+		if body.MaxAgeHours != nil && *body.MaxAgeHours > 0 {
+			maxAge = time.Duration(*body.MaxAgeHours) * time.Hour
+		}
+		if body.KeepN != nil && *body.KeepN > 0 {
+			keepN = *body.KeepN
+		}
 	}
 
-	deleted, err := m365CloudClient.CleanupOldConversations(maxAge, keepN)
-	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "m365_error", err.Error())
+	deleted := 0
+	var cloudErr error
+	if m365CloudClient != nil {
+		d, err := m365CloudClient.CleanupOldConversations(maxAge, keepN)
+		deleted += d
+		cloudErr = err
+	}
+	if cleanAll {
+		seen := map[string]bool{}
+		for _, sess := range s.sessionResolver.ListSessions() {
+			if sess.ConversationID == "" || seen[sess.ConversationID] {
+				continue
+			}
+			seen[sess.ConversationID] = true
+			s.dropConversation(sess.ConversationID)
+			deleted++
+		}
+	}
+	if cloudErr != nil && !cleanAll {
+		writeOpenAIError(w, http.StatusBadGateway, "m365_error", cloudErr.Error())
 		return
 	}
-	jsonOut(w, map[string]any{"status": "cleaned", "deleted": deleted})
+	resp := map[string]any{"status": "cleaned", "deleted": deleted}
+	if cloudErr != nil {
+		resp["warning"] = cloudErr.Error()
+	}
+	jsonOut(w, resp)
 }
 
 func (s *Server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {

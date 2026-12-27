@@ -973,6 +973,9 @@ func (s *Server) refreshAccount(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadGateway, "token_refresh_error", err.Error())
 		return
 	}
+	if s.accountPool != nil {
+		s.accountPool.ClearAccountModelDenials(acc.ID)
+	}
 	jsonOut(w, map[string]any{"status": "refreshed", "account": map[string]any{
 		"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName,
 		"status": acc.Status, "expiresAt": acc.ExpiresAt, "updatedAt": acc.UpdatedAt,
@@ -1295,6 +1298,9 @@ func (s *Server) callbackPKCE(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
+	}
+	if s.accountPool != nil {
+		s.accountPool.ClearAccountModelDenials(acc.ID)
 	}
 	s.mu.Lock()
 	p.Status = "authenticated"

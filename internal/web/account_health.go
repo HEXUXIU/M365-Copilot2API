@@ -491,6 +491,7 @@ type accountHealth struct {
 	lastThrottling         map[string]any
 	authFailReason         map[string]string
 	quotaAttempts          map[string]int
+	modelDenied            map[string]time.Time
 	lastCategory           ErrorCategory
 	lastCategoryAt         time.Time
 }
@@ -509,6 +510,7 @@ func newAccountHealth() *accountHealth {
 		lastThrottling:         map[string]any{},
 		authFailReason:         map[string]string{},
 		quotaAttempts:          map[string]int{},
+		modelDenied:            map[string]time.Time{},
 	}
 }
 
@@ -1058,4 +1060,63 @@ func (h *accountHealth) AnyRateLimited() bool {
 		}
 	}
 	return false
+}
+
+const modelNotEntitledTTL = time.Hour
+
+func modelDenialKey(accountID, tone string) string {
+	return accountID + "|" + strings.ToLower(strings.TrimSpace(tone))
+}
+
+func (h *accountHealth) MarkModelNotEntitled(accountID, tone string) {
+	if accountID == "" || strings.TrimSpace(tone) == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.modelDenied == nil {
+		h.modelDenied = map[string]time.Time{}
+	}
+	h.modelDenied[modelDenialKey(accountID, tone)] = time.Now().Add(modelNotEntitledTTL)
+}
+
+func (h *accountHealth) ClearModelNotEntitled(accountID, tone string) {
+	if accountID == "" || strings.TrimSpace(tone) == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.modelDenied, modelDenialKey(accountID, tone))
+}
+
+func (h *accountHealth) ClearAccountModelDenials(accountID string) {
+	if accountID == "" {
+		return
+	}
+	prefix := accountID + "|"
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for k := range h.modelDenied {
+		if strings.HasPrefix(k, prefix) {
+			delete(h.modelDenied, k)
+		}
+	}
+}
+
+func (h *accountHealth) IsModelDenied(accountID, tone string) bool {
+	if accountID == "" || strings.TrimSpace(tone) == "" {
+		return false
+	}
+	key := modelDenialKey(accountID, tone)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	until, ok := h.modelDenied[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(h.modelDenied, key)
+		return false
+	}
+	return true
 }

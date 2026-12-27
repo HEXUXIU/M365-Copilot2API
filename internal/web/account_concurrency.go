@@ -2,11 +2,13 @@ package web
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 
+	"m365-copilot2api/internal/auth"
 	"m365-copilot2api/internal/chathub"
 )
 
@@ -132,44 +134,159 @@ func (s *Server) accountClient(accountID string) *chathub.Client {
 	return s.chat
 }
 
+func (s *Server) nextEligibleForTone(tried map[string]bool, tone string) (auth.AccountToken, bool) {
+	for _, a := range s.tokens.List() {
+		if tried[a.ID] || !s.tokens.ScheduleEnabled(a.ID) || !s.accountAvailable(a.ID) {
+			continue
+		}
+		if s.accountPool != nil && s.accountPool.IsModelDenied(a.ID, tone) {
+			continue
+		}
+		if tok, err := s.tokens.EnsureValid(a.ID); err == nil {
+			return tok, true
+		}
+	}
+	return auth.AccountToken{}, false
+}
+
 func (s *Server) chatWithAccount(ctx context.Context, accountID string, account chathub.Account, request chathub.Request) (chathub.Result, error) {
-	release, err := s.accountConcurrency.Acquire(ctx, accountID)
-	if err != nil {
-		return chathub.Result{}, err
+	tried := map[string]bool{}
+	curID, curAcc := accountID, account
+	if s.accountPool != nil && request.Tone != "" && s.accountPool.IsModelDenied(curID, request.Tone) {
+		tried[curID] = true
+		if next, ok := s.nextEligibleForTone(tried, request.Tone); ok {
+			curID = next.ID
+			curAcc = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
+		}
 	}
-	defer release()
-	if s.accountPool != nil {
-		s.accountPool.MarkCall(accountID)
+	for {
+		tried[curID] = true
+		reqCopy := request
+		accCopy := curAcc
+		release, err := s.accountConcurrency.Acquire(ctx, curID)
+		if err != nil {
+			return chathub.Result{}, err
+		}
+		if s.accountPool != nil {
+			s.accountPool.MarkCall(curID)
+		}
+		result, err := s.accountClient(curID).Chat(ctx, accCopy, reqCopy)
+		release()
+		s.markAccountResult(curID, err)
+		if errors.Is(err, chathub.ErrModelNotEntitled) && s.accountPool != nil && request.Tone != "" {
+			s.accountPool.MarkModelNotEntitled(curID, request.Tone)
+			if next, ok := s.nextEligibleForTone(tried, request.Tone); ok {
+				curID = next.ID
+				curAcc = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
+				continue
+			}
+		} else if err == nil && s.accountPool != nil && request.Tone != "" {
+			s.accountPool.ClearModelNotEntitled(curID, request.Tone)
+		}
+		return result, err
 	}
-	result, err := s.accountClient(accountID).Chat(ctx, account, request)
-	s.markAccountResult(accountID, err)
-	return result, err
 }
 
 func (s *Server) chatWithAccountEvents(ctx context.Context, accountID string, account chathub.Account, request chathub.Request, onEvent func(chathub.StreamEvent) error) (chathub.Result, error) {
-	release, err := s.accountConcurrency.Acquire(ctx, accountID)
-	if err != nil {
-		return chathub.Result{}, err
+	tried := map[string]bool{}
+	curID, curAcc := accountID, account
+	if s.accountPool != nil && request.Tone != "" && s.accountPool.IsModelDenied(curID, request.Tone) {
+		tried[curID] = true
+		if next, ok := s.nextEligibleForTone(tried, request.Tone); ok {
+			curID = next.ID
+			curAcc = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
+		}
 	}
-	defer release()
-	if s.accountPool != nil {
-		s.accountPool.MarkCall(accountID)
+	for {
+		tried[curID] = true
+		reqCopy := request
+		accCopy := curAcc
+		release, err := s.accountConcurrency.Acquire(ctx, curID)
+		if err != nil {
+			return chathub.Result{}, err
+		}
+		if s.accountPool != nil {
+			s.accountPool.MarkCall(curID)
+		}
+		emitted := false
+		wrapped := onEvent
+		if onEvent != nil {
+			wrapped = func(ev chathub.StreamEvent) error {
+				if ev.Text != "" || ev.ToolName != "" || len(ev.Arguments) > 0 {
+					emitted = true
+				}
+				return onEvent(ev)
+			}
+		}
+		result, err := s.accountClient(curID).ChatWithEvents(ctx, accCopy, reqCopy, wrapped)
+		release()
+		s.markAccountResult(curID, err)
+		if !emitted && errors.Is(err, chathub.ErrModelNotEntitled) && s.accountPool != nil && request.Tone != "" {
+			s.accountPool.MarkModelNotEntitled(curID, request.Tone)
+			if next, ok := s.nextEligibleForTone(tried, request.Tone); ok {
+				curID = next.ID
+				curAcc = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
+				continue
+			}
+		} else if err == nil && s.accountPool != nil && request.Tone != "" {
+			s.accountPool.ClearModelNotEntitled(curID, request.Tone)
+		}
+		return result, err
 	}
-	result, err := s.accountClient(accountID).ChatWithEvents(ctx, account, request, onEvent)
-	s.markAccountResult(accountID, err)
-	return result, err
 }
 
 func (s *Server) chatWithAccountReasoning(ctx context.Context, accountID string, account chathub.Account, request chathub.Request, onDelta, onReasoning func(string) error) (chathub.Result, error) {
-	release, err := s.accountConcurrency.Acquire(ctx, accountID)
-	if err != nil {
-		return chathub.Result{}, err
+	tried := map[string]bool{}
+	curID, curAcc := accountID, account
+	if s.accountPool != nil && request.Tone != "" && s.accountPool.IsModelDenied(curID, request.Tone) {
+		tried[curID] = true
+		if next, ok := s.nextEligibleForTone(tried, request.Tone); ok {
+			curID = next.ID
+			curAcc = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
+		}
 	}
-	defer release()
-	if s.accountPool != nil {
-		s.accountPool.MarkCall(accountID)
+	for {
+		tried[curID] = true
+		reqCopy := request
+		accCopy := curAcc
+		release, err := s.accountConcurrency.Acquire(ctx, curID)
+		if err != nil {
+			return chathub.Result{}, err
+		}
+		if s.accountPool != nil {
+			s.accountPool.MarkCall(curID)
+		}
+		emitted := false
+		var wrapDelta, wrapReason func(string) error
+		if onDelta != nil {
+			wrapDelta = func(d string) error {
+				if d != "" {
+					emitted = true
+				}
+				return onDelta(d)
+			}
+		}
+		if onReasoning != nil {
+			wrapReason = func(r string) error {
+				if r != "" {
+					emitted = true
+				}
+				return onReasoning(r)
+			}
+		}
+		result, err := s.accountClient(curID).ChatWithReasoning(ctx, accCopy, reqCopy, wrapDelta, wrapReason)
+		release()
+		s.markAccountResult(curID, err)
+		if !emitted && errors.Is(err, chathub.ErrModelNotEntitled) && s.accountPool != nil && request.Tone != "" {
+			s.accountPool.MarkModelNotEntitled(curID, request.Tone)
+			if next, ok := s.nextEligibleForTone(tried, request.Tone); ok {
+				curID = next.ID
+				curAcc = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
+				continue
+			}
+		} else if err == nil && s.accountPool != nil && request.Tone != "" {
+			s.accountPool.ClearModelNotEntitled(curID, request.Tone)
+		}
+		return result, err
 	}
-	result, err := s.accountClient(accountID).ChatWithReasoning(ctx, account, request, onDelta, onReasoning)
-	s.markAccountResult(accountID, err)
-	return result, err
 }

@@ -28,12 +28,16 @@ import (
 )
 
 type pendingPKCE struct {
-	Verifier    string
-	Created     time.Time
-	Status      string
-	Account     any
-	Error       string
-	RedirectURI string
+	Verifier      string
+	Created       time.Time
+	Status        string
+	Account       any
+	Error         string
+	RedirectURI   string
+	AccountType   string
+	ClientID      string
+	Scope         string
+	TokenEndpoint string
 }
 
 // configuredLogLevel is the process-wide verbosity. It starts from
@@ -336,7 +340,7 @@ func (s *Server) PreheatPool() {
 			oid, tid := extractOIDTID(acc.AccessToken)
 			acc.OID, acc.TID = oid, tid
 		}
-		if acc.OID == "" {
+		if acc.OID == "" || acc.AccountType == "consumer" {
 			continue
 		}
 		// Warm through the account's own client so a proxy-bound account warms
@@ -437,6 +441,9 @@ func (s *Server) keepPoolWarm() {
 	for _, acc := range cands {
 		if budget <= 0 {
 			break
+		}
+		if acc.AccountType == "consumer" {
+			continue
 		}
 		need := s.poolRefillNeed(acc)
 		if need <= 0 {
@@ -919,6 +926,7 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt        time.Time  `json:"expiresAt,omitempty"`
 		UpdatedAt        time.Time  `json:"updatedAt,omitempty"`
 		BoundProxy       string     `json:"boundProxy,omitempty"`
+		AccountType      string     `json:"accountType,omitempty"`
 	}
 	out := make([]view, 0, len(list))
 	for _, a := range list {
@@ -950,7 +958,7 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 			AuthFailReason: authFailReason,
 			CooldownUntil:  cooldownUntil, Throttling: throttling, Concurrency: concurrency,
 			OID: a.OID, TID: a.TID,
-			ExpiresAt: a.ExpiresAt, UpdatedAt: a.UpdatedAt, BoundProxy: a.BoundProxy,
+			ExpiresAt: a.ExpiresAt, UpdatedAt: a.UpdatedAt, BoundProxy: a.BoundProxy, AccountType: a.AccountType,
 		})
 	}
 	jsonOut(w, map[string]any{"accounts": out, "health": s.accountPool.Snapshot()})
@@ -1164,7 +1172,15 @@ func (s *Server) bindProxy(w http.ResponseWriter, r *http.Request) {
 	jsonOut(w, map[string]any{"ok": true, "id": body.ID, "boundProxy": acc.BoundProxy})
 }
 
-func (s *Server) startPKCE(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) startPKCE(w http.ResponseWriter, r *http.Request) {
+	accountType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("account_type")))
+	if accountType == "" {
+		accountType = "work"
+	}
+	if accountType != "work" && accountType != "consumer" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid account_type (use work or consumer)")
+		return
+	}
 	v, err := auth.Verifier()
 	if err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", "pkce failure")
@@ -1177,19 +1193,39 @@ func (s *Server) startPKCE(w http.ResponseWriter, _ *http.Request) {
 	}
 	state := hex.EncodeToString(b)
 	redirectURI := auth.RedirectURI()
+	clientID := auth.ClientID()
+	authEndpoint := auth.AuthorizeEndpoint()
+	tokenEndpoint := auth.TokenEndpoint()
+	scope := auth.Scope()
+	if accountType == "consumer" {
+		clientID = auth.DefaultClientID
+		authEndpoint = auth.ConsumerAuthorizeEndpoint()
+		tokenEndpoint = auth.ConsumerTokenEndpoint()
+		scope = auth.ConsumerScope()
+	}
 	s.mu.Lock()
-	s.pkce[state] = pendingPKCE{Verifier: v, Created: time.Now(), Status: "pending", RedirectURI: redirectURI}
+	s.pkce[state] = pendingPKCE{
+		Verifier:      v,
+		Created:       time.Now(),
+		Status:        "pending",
+		RedirectURI:   redirectURI,
+		AccountType:   accountType,
+		ClientID:      clientID,
+		Scope:         scope,
+		TokenEndpoint: tokenEndpoint,
+	}
 	s.mu.Unlock()
 	jsonOut(w, map[string]string{
-		"status": "pkce_ready",
-		"state":  state,
+		"status":      "pkce_ready",
+		"state":       state,
+		"accountType": accountType,
 		"url": auth.AuthorizationURL(
-			auth.AuthorizeEndpoint(),
-			auth.ClientID(),
+			authEndpoint,
+			clientID,
 			redirectURI,
 			state,
 			auth.Challenge(v),
-			auth.Scope(),
+			scope,
 		),
 		"redirectUri": redirectURI,
 		"note":        "If redirect is nativeclient, paste the final URL/code into /api/auth/callback after login.",
@@ -1275,7 +1311,13 @@ func (s *Server) callbackPKCE(w http.ResponseWriter, r *http.Request) {
 	if redirectURI == "" {
 		redirectURI = auth.RedirectURI()
 	}
-	tok, err := auth.ExchangeCode(code, p.Verifier, redirectURI)
+	tok, err := auth.ExchangeCodeWithOptions(code, p.Verifier, p.ClientID, redirectURI, p.Scope, p.TokenEndpoint)
+	if err == nil && (p.AccountType == "consumer" || auth.IsConsumerTenant(tok.TenantID)) {
+		tok.AccountType = "consumer"
+		if tok.TenantID == "" || tok.TenantID == auth.ConsumerMSATenantID {
+			tok.TenantID = auth.ConsumerChatTenantID
+		}
+	}
 	if err != nil {
 		logOAuthError("code_exchange", err)
 		s.mu.Lock()
@@ -1298,7 +1340,7 @@ func (s *Server) callbackPKCE(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	p.Status = "authenticated"
-	p.Account = map[string]any{"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName, "status": acc.Status, "oid": acc.OID, "tid": acc.TID}
+	p.Account = map[string]any{"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName, "status": acc.Status, "oid": acc.OID, "tid": acc.TID, "accountType": acc.AccountType}
 	s.pkce[state] = p
 	s.mu.Unlock()
 	// Hot-reload the cloud client so conversation management works immediately
@@ -1314,7 +1356,7 @@ func (s *Server) callbackPKCE(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, map[string]any{
 		"status":  "authenticated",
-		"account": map[string]any{"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName, "status": acc.Status, "oid": acc.OID, "tid": acc.TID},
+		"account": map[string]any{"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName, "status": acc.Status, "oid": acc.OID, "tid": acc.TID, "accountType": acc.AccountType},
 	})
 }
 

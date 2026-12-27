@@ -35,6 +35,8 @@ type AccountToken struct {
 	TID               string    `json:"tid,omitempty"`
 	ClientID          string    `json:"clientId,omitempty"`
 	BoundProxy        string    `json:"boundProxy,omitempty"`
+	AccountType       string    `json:"accountType,omitempty"`
+	AnchorMailbox     string    `json:"anchorMailbox,omitempty"`
 }
 
 type Cache struct {
@@ -427,6 +429,10 @@ func (s *Store) Upsert(tok TokenSet) (AccountToken, error) {
 	if id == "" {
 		id = fmt.Sprintf("account-%s-%04x", time.Now().Format("150405"), cryptoRandUint16())
 	}
+	clientID := ClientID()
+	if tok.AccountType == "consumer" {
+		clientID = DefaultClientID
+	}
 	acc := AccountToken{
 		ID:           id,
 		Email:        tok.Email,
@@ -438,7 +444,8 @@ func (s *Store) Upsert(tok TokenSet) (AccountToken, error) {
 		UpdatedAt:    time.Now(),
 		OID:          firstNonEmpty(tok.HomeOID, id),
 		TID:          tok.TenantID,
-		ClientID:     ClientID(),
+		ClientID:     clientID,
+		AccountType:  tok.AccountType,
 	}
 	found := false
 	for i, existing := range s.data.Accounts {
@@ -459,6 +466,12 @@ func (s *Store) Upsert(tok TokenSet) (AccountToken, error) {
 			}
 			if acc.BoundProxy == "" {
 				acc.BoundProxy = existing.BoundProxy
+			}
+			if acc.AccountType == "" {
+				acc.AccountType = existing.AccountType
+			}
+			if acc.AnchorMailbox == "" {
+				acc.AnchorMailbox = existing.AnchorMailbox
 			}
 			s.data.Accounts[i] = acc
 			found = true
@@ -584,14 +597,24 @@ func (s *Store) refreshInflight(acc AccountToken) (AccountToken, error) {
 	f := &inflightRefresh{done: make(chan struct{})}
 	s.inflight[acc.ID] = f
 	s.mu.Unlock()
-	endpoint := TokenEndpoint()
-	if acc.ClientID == DeviceClientID() {
-		endpoint = DeviceTokenEndpoint()
+	var tok TokenSet
+	var err error
+	if acc.AccountType == "consumer" {
+		if acc.AnchorMailbox != "" {
+			tok, err = RefreshConsumer(acc.RefreshToken, acc.AnchorMailbox, acc.OID)
+		} else {
+			tok, err = RefreshWithOptions(acc.RefreshToken, acc.ClientID, ConsumerScope(), ConsumerTokenEndpoint(), acc.OID, ConsumerMSATenantID)
+		}
+	} else {
+		endpoint := TokenEndpoint()
+		if acc.ClientID == DeviceClientID() {
+			endpoint = DeviceTokenEndpoint()
+		}
+		if acc.TID != "" && acc.ClientID != DeviceClientID() && strings.Contains(endpoint, "/common/") {
+			endpoint = strings.Replace(endpoint, "/common/", "/"+acc.TID+"/", 1)
+		}
+		tok, err = Refresh(acc.RefreshToken, acc.ClientID, endpoint, acc.OID, acc.TID)
 	}
-	if acc.TID != "" && acc.ClientID != DeviceClientID() && strings.Contains(endpoint, "/common/") {
-		endpoint = strings.Replace(endpoint, "/common/", "/"+acc.TID+"/", 1)
-	}
-	tok, err := Refresh(acc.RefreshToken, acc.ClientID, endpoint, acc.OID, acc.TID)
 	if err != nil {
 		s.mu.Lock()
 		for i, a := range s.data.Accounts {

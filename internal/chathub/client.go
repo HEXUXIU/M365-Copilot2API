@@ -371,6 +371,12 @@ type Account struct {
 	AccessToken string
 	OID         string
 	TID         string
+	IsConsumer  bool
+	Origin      string
+}
+
+func isConsumerRequest(acc Account, req Request) bool {
+	return acc.IsConsumer || req.LicenseType == "Free" || req.Scenario == "OfficeWebFreeConsumerCopilot"
 }
 
 type Request struct {
@@ -656,7 +662,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	var reused bool
 	phase = PhaseDial
 
-	if c.Pool != nil {
+	if c.Pool != nil && !isConsumerRequest(acc, req) {
 		if !poolEligible {
 			// Continuation requests must dial fresh; skip pool Take entirely.
 		} else {
@@ -680,7 +686,13 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	}
 	if conn == nil {
 		var resp *http.Response
-		conn, resp, err = c.Dialer.DialContext(ctx, wsURL, c.HTTPHeader.Clone())
+		dialHdr := c.HTTPHeader.Clone()
+		if acc.Origin != "" {
+			dialHdr.Set("Origin", acc.Origin)
+		} else if isConsumerRequest(acc, req) {
+			dialHdr.Set("Origin", "https://copilot.com")
+		}
+		conn, resp, err = c.Dialer.DialContext(ctx, wsURL, dialHdr)
 		if err != nil {
 			return Result{}, classifyDialFailure(resp, err)
 		}
@@ -1350,7 +1362,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					derived:                   &derivedEvents{},
 					Timestamps:                ts,
 				}
-				if c.Pool != nil {
+				if c.Pool != nil && !isConsumerRequest(acc, req) {
 					go func() {
 						warmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 						defer cancel()
@@ -1716,10 +1728,17 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	for i, id := range federatedConns {
 		fcAny[i] = id
 	}
+	isConsumer := req.LicenseType == "Free" || req.Scenario == "OfficeWebFreeConsumerCopilot"
+	clientPlatform := "mcmcopilot-web"
+	clientEntrypoint := "mcmcopilot-officeweb"
+	if isConsumer {
+		clientPlatform = "copilotcom-web"
+		clientEntrypoint = "copilotcom-officeweb"
+	}
 	clientInfo := map[string]any{
-		"clientPlatform":        "mcmcopilot-web",
+		"clientPlatform":        clientPlatform,
 		"clientAppName":         "Office",
-		"clientEntrypoint":      "mcmcopilot-officeweb",
+		"clientEntrypoint":      clientEntrypoint,
 		"clientSessionId":       req.SessionID,
 		"ProductCategory":       "Chat",
 		"clientAppType":         "Web",
@@ -1729,16 +1748,12 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"clientPlatformVersion": "10",
 	}
 	message := map[string]any{
-		"author":                "user",
-		"attachments":           req.Attachments,
-		"inputMethod":           "Keyboard",
-		"text":                  text,
-		"entityAnnotationTypes": []string{"People", "File", "Event", "Email", "TeamsMessage"},
-		"requestId":             requestID,
-		"locationInfo": map[string]any{
-			"timeZoneOffset": tzOffset,
-			"timeZone":       tz,
-		},
+		"author":                        "user",
+		"attachments":                   req.Attachments,
+		"inputMethod":                   "Keyboard",
+		"text":                          text,
+		"entityAnnotationTypes":         []string{"People", "File", "Event", "Email", "TeamsMessage"},
+		"requestId":                     requestID,
 		"locale":                        locale,
 		"messageType":                   "Chat",
 		"experienceType":                "Default",
@@ -1746,6 +1761,12 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		"clientPreferences":             map[string]any{},
 		"connectedFederatedConnections": fcAny,
 		"clientInfo":                    clientInfo,
+	}
+	if !isConsumer {
+		message["locationInfo"] = map[string]any{
+			"timeZoneOffset": tzOffset,
+			"timeZone":       tz,
+		}
 	}
 	// The browser does not send an OpenAI attachments array to ChatHub. It
 	// sends a file annotation after the file has been uploaded by Office.

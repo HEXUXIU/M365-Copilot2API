@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"m365-copilot2api/internal/auth"
 	"m365-copilot2api/internal/chathub"
 )
 
@@ -132,6 +133,21 @@ func (s *Server) accountClient(accountID string) *chathub.Client {
 	return s.chat
 }
 
+func (s *Server) applyAccountDefaults(accountID string, account *chathub.Account, request *chathub.Request) {
+	if acc, ok := s.tokens.Get(accountID); ok && acc.AccountType == "consumer" {
+		account.IsConsumer = true
+		account.Origin = auth.ConsumerOrigin
+		if account.TID == "" {
+			account.TID = auth.ConsumerChatTenantID
+		}
+		request.LicenseType = auth.ConsumerLicenseType
+		request.Scenario = auth.ConsumerScenario
+	} else {
+		account.IsConsumer = false
+		account.Origin = ""
+	}
+}
+
 func (s *Server) chatWithAccount(ctx context.Context, accountID string, account chathub.Account, request chathub.Request) (chathub.Result, error) {
 	release, err := s.accountConcurrency.Acquire(ctx, accountID)
 	if err != nil {
@@ -141,6 +157,7 @@ func (s *Server) chatWithAccount(ctx context.Context, accountID string, account 
 	if s.accountPool != nil {
 		s.accountPool.MarkCall(accountID)
 	}
+	s.applyAccountDefaults(accountID, &account, &request)
 	result, err := s.accountClient(accountID).Chat(ctx, account, request)
 	s.markAccountResult(accountID, err)
 	return result, err
@@ -155,6 +172,7 @@ func (s *Server) chatWithAccountEvents(ctx context.Context, accountID string, ac
 	if s.accountPool != nil {
 		s.accountPool.MarkCall(accountID)
 	}
+	s.applyAccountDefaults(accountID, &account, &request)
 	result, err := s.accountClient(accountID).ChatWithEvents(ctx, account, request, onEvent)
 	s.markAccountResult(accountID, err)
 	return result, err
@@ -169,6 +187,7 @@ func (s *Server) chatWithAccountReasoning(ctx context.Context, accountID string,
 	if s.accountPool != nil {
 		s.accountPool.MarkCall(accountID)
 	}
+	s.applyAccountDefaults(accountID, &account, &request)
 	result, err := s.accountClient(accountID).ChatWithReasoning(ctx, account, request, onDelta, onReasoning)
 	s.markAccountResult(accountID, err)
 	return result, err

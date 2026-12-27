@@ -17,6 +17,7 @@ type Account = {
   cooldownUntil?: string;
   updatedAt?: string;
   boundProxy?: string;
+  accountType?: string;
 };
 
 type Push = (m: string, k?: "success" | "error" | "info") => void;
@@ -29,6 +30,7 @@ export function AccountsPage({ push }: { push: Push }) {
   const [filter, setFilter] = useState<"all" | "online" | "cooldown" | "offline">("all");
   const [loading, setLoading] = useState(true);
 
+  const [authType, setAuthType] = useState<"work" | "consumer">("work");
   const [callback, setCallback] = useState("");
   const [authState, setAuthState] = useState("");
   const [authMsg, setAuthMsg] = useState<{ kind: "info" | "success" | "error"; text: string } | null>(null);
@@ -85,7 +87,7 @@ export function AccountsPage({ push }: { push: Push }) {
 
   const startAuth = async () => {
     try {
-      const d = await api("/api/auth/start");
+      const d = await api(`/api/auth/start?account_type=${encodeURIComponent(authType)}`);
       setAuthState(d.state ?? "");
       const popup = window.open(d.url, "pkce", "width=600,height=800");
       popupRef.current = popup;
@@ -208,6 +210,17 @@ export function AccountsPage({ push }: { push: Push }) {
               </div>
             ))}
           </div>
+          <div className="form-group" style={{ marginBottom: 12 }}>
+            <label className="form-label">{t("Account type")}</label>
+            <select
+              className="form-input"
+              value={authType}
+              onChange={(e) => setAuthType(e.target.value === "consumer" ? "consumer" : "work")}
+            >
+              <option value="work">{t("Work / School (M365 Copilot)")}</option>
+              <option value="consumer">{t("Personal / Family / Premium (copilot.com)")}</option>
+            </select>
+          </div>
           <button className="btn primary" style={{ width: "100%", marginBottom: 12 }} onClick={startAuth}>
             {t("Start authorization")}
           </button>
@@ -294,6 +307,10 @@ export function AccountsPage({ push }: { push: Push }) {
                             <b>{a.displayName || a.email}</b>
                             <div style={{ fontSize: 11, color: "var(--muted)", overflowWrap: "anywhere" }}>{a.email}</div>
                             <div style={{ display: "flex", gap: 4, marginTop: 3, flexWrap: "wrap" }}>
+                              <span className="status">
+                                <span className="dot" />
+                                {a.accountType === "consumer" ? t("Personal") : t("Work/Edu")}
+                              </span>
                               {!a.webSearchEnabled && <span className="status warn"><span className="dot" />{t("No search")}</span>}
                               {a.systemPrompt ? <span className="status online"><span className="dot" />{t("Custom prompt")}</span> : null}
                             </div>

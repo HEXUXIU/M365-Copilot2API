@@ -56,7 +56,14 @@ func compactToolResult(s string, limit int) string {
 	if tail < 80 {
 		tail = 80
 	}
-	return s[:head] + fmt.Sprintf("\n... [truncated %d bytes] ...\n", len(s)-head-tail) + s[len(s)-tail:]
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	start := len(s) - tail
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[:head] + fmt.Sprintf("\n... [truncated %d bytes] ...\n", start-head) + s[start:]
 }
 
 // scopedCallID returns a globally unique tool call id. The scope parameters
@@ -153,7 +160,7 @@ func (l agentLedger) RouterContext() string {
 		RepeatedCall bool           `json:"repeated_call"`
 	}
 	b, _ := json.Marshal(compact{l.Completed, l.Pending, l.RepeatedCall})
-	hint := "Use only this compact evidence. A completed call is final evidence; do not issue the same name and arguments again."
+	hint := "This ledger summarizes completed calls; use the full tool results in the conversation when available. A completed call is final evidence; do not issue the same name and arguments again."
 	if l.RepeatedFailure {
 		hint += " The same call failed repeatedly; change strategy instead of retrying unchanged."
 	}

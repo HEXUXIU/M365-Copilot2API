@@ -114,6 +114,7 @@ func readUsageFile(path string) []UsageRecord {
 	for scanner.Scan() {
 		var rec UsageRecord
 		if json.Unmarshal(scanner.Bytes(), &rec) == nil {
+			rec.APIKeyPrefix = maskAPIKeyPrefix(rec.APIKeyPrefix)
 			recs = append(recs, rec)
 		}
 	}
@@ -126,7 +127,26 @@ func (s *usageLog) trim() {
 	}
 }
 
+func maskAPIKeyPrefix(key string) string {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return ""
+	}
+	// Preserve prefixes produced by older Bearer extraction and this helper.
+	if key == "***" || (len(key) == 11 && strings.HasSuffix(key, "...")) || (len(key) == 4 && strings.HasSuffix(key, "***")) {
+		return key
+	}
+	if len(key) <= 8 {
+		if len(key) == 1 {
+			return "***"
+		}
+		return key[:1] + "***"
+	}
+	return key[:8] + "..."
+}
+
 func (s *usageLog) record(rec UsageRecord) {
+	rec.APIKeyPrefix = maskAPIKeyPrefix(rec.APIKeyPrefix)
 	s.mu.Lock()
 	s.records = append(s.records, rec)
 	s.trim()

@@ -237,59 +237,55 @@ func (c *M365CloudClient) ListConversations() ([]map[string]any, error) {
 }
 
 func (c *M365CloudClient) CleanupOldConversations(maxAge time.Duration, keepN int) (int, error) {
-	// 微软历史列表是"滑动式"的：RefreshNavPane 一次只返回一屏对话，
-	// 删除后进行到的对话会顶上来成为新一批。因此循环拉取删除，直到列表清空。
+	return cleanupCloudConversations(c.ListConversations, c.DeleteConversation, nil, maxAge, keepN, false)
+}
+
+// ListConversations only returns the current page. Remember retained IDs across
+// pages so a later refresh cannot count the same conversation against keepN twice.
+func cleanupCloudConversations(list func() ([]map[string]any, error), remove func(string) error, onDelete func(string), maxAge time.Duration, keepN int, cleanAll bool) (int, error) {
 	now := time.Now().UnixMilli()
 	deleted := 0
-	kept := 0
+	kept := map[string]bool{}
+	removed := map[string]bool{}
 	for round := 0; round < 100; round++ {
-		chats, err := c.ListConversations()
+		chats, err := list()
 		if err != nil {
 			return deleted, err
 		}
-		if len(chats) == 0 {
-			break
-		}
 		anyDeleted := false
+		var lastErr error
 		for _, chat := range chats {
 			convID, _ := chat["conversationId"].(string)
+			if convID == "" || removed[convID] || kept[convID] {
+				continue
+			}
 			createTime, ok := chat["createTimeUtc"].(float64)
-			if convID == "" {
-				continue
-			}
-			if !ok {
-				continue
-			}
-
-			age := time.Duration(now-int64(createTime)) * time.Millisecond
-			if age > maxAge {
-				if err := c.DeleteConversation(convID); err != nil {
-					log.Printf("[m365-cloud] failed to delete %s: %v", convID, err)
+			if !cleanAll {
+				if !ok {
 					continue
 				}
-				deleted++
-				anyDeleted = true
-			} else {
-				if kept >= keepN {
-					if err := c.DeleteConversation(convID); err != nil {
-						log.Printf("[m365-cloud] failed to delete %s: %v", convID, err)
-						continue
-					}
-					deleted++
-					anyDeleted = true
-				} else {
-					kept++
+				age := time.Duration(now-int64(createTime)) * time.Millisecond
+				if age <= maxAge && len(kept) < keepN {
+					kept[convID] = true
+					continue
 				}
 			}
+			if err := remove(convID); err != nil {
+				lastErr = err
+				continue
+			}
+			removed[convID] = true
+			deleted++
+			anyDeleted = true
+			if onDelete != nil {
+				onDelete(convID)
+			}
 		}
-		// 本轮没有任何删除（剩余的都是保留项），列表不会再变化，停止循环。
 		if !anyDeleted {
-			break
+			return deleted, lastErr
 		}
 	}
-
-	log.Printf("[m365-cloud] cleanup: deleted %d, kept %d", deleted, kept)
-	return deleted, nil
+	return deleted, fmt.Errorf("conversation cleanup exceeded page limit")
 }
 
 type stringReader string

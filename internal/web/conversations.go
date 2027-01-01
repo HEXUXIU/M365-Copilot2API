@@ -293,15 +293,20 @@ func (s *Server) handleM365Cleanup(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
+	var body struct {
+		MaxAgeHours int `json:"max_age_hours"`
+		KeepN       int `json:"keep_n"`
+		CleanAll    bool `json:"clean_all"`
+	}
+	if json.NewDecoder(r.Body).Decode(&body) != nil || body.MaxAgeHours < 0 || body.KeepN < 0 ||
+		(body.CleanAll && (body.MaxAgeHours != 0 || body.KeepN != 0)) {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid cleanup request")
+		return
+	}
 	if m365CloudClient == nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "m365_not_configured", "M365 cloud client not configured. Please add an M365 account first via PKCE authorization.")
 		return
 	}
-	var body struct {
-		MaxAgeHours int `json:"max_age_hours"`
-		KeepN       int `json:"keep_n"`
-	}
-	json.NewDecoder(r.Body).Decode(&body)
 
 	maxAge := time.Duration(body.MaxAgeHours) * time.Hour
 	if maxAge <= 0 {
@@ -312,7 +317,9 @@ func (s *Server) handleM365Cleanup(w http.ResponseWriter, r *http.Request) {
 		keepN = 5
 	}
 
-	deleted, err := m365CloudClient.CleanupOldConversations(maxAge, keepN)
+	// The existing UI sends {} for old-conversation cleanup. Require explicit
+	// clean_all to remove everything, and unbind only confirmed cloud deletions.
+	deleted, err := cleanupCloudConversations(m365CloudClient.ListConversations, m365CloudClient.DeleteConversation, s.dropConversation, maxAge, keepN, body.CleanAll)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadGateway, "m365_error", err.Error())
 		return

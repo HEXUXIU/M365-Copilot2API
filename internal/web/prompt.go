@@ -68,7 +68,8 @@ func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) 
 			continue
 		}
 		if role == "tool" {
-			txt = compactToolResult(txt, 4000)
+			// The context budget already accounts for complete tool results.
+			// Keep file contents intact; only diagnostic/ledger summaries may be compacted.
 			b.WriteString(fmt.Sprintf("\n[tool result id=%s]\n%s\n", m.ToolCallID, txt))
 			continue
 		}

@@ -14,28 +14,43 @@ func classifyUpdateMessages(messages []any) []StreamEvent {
 		text, _ := m["text"].(string)
 		mt, _ := m["messageType"].(string)
 		ct, _ := m["contentType"].(string)
-		origin, _ := m["contentOrigin"].(string)
-		cot, _ := m["addToChainOfThought"].(bool)
-		kind := "text"
-		if mt == "Progress" || ct == "SearchResults" || ct == "Code" || ct == "ToolCall" {
-			kind = "progress"
-		}
-		// ChatHub marks the multi-step reasoning transcript (ChainOfThought cards)
-		// via contentOrigin and addToChainOfThought. Expose it separately so the
-		// OpenAI-compatible layer can render it as reasoning_content.
-		if origin == "ChainOfThoughtSummary" || cot {
-			kind = "reasoning"
-		}
+		kind := messageEventKind(m)
 		name, args := extractToolFields(m)
-		if name != "" && len(args) > 0 {
-			kind = "tool"
-		}
 		if text == "" && kind == "text" {
 			continue
 		}
 		out = append(out, StreamEvent{Kind: kind, Text: text, MessageType: mt, ContentType: ct, ToolName: name, Arguments: args})
 	}
 	return out
+}
+
+// Use the same classifier for event routing and visible-text snapshots.
+func messageEventKind(m map[string]any) string {
+	mt, _ := m["messageType"].(string)
+	ct, _ := m["contentType"].(string)
+	origin, _ := m["contentOrigin"].(string)
+	cot, _ := m["addToChainOfThought"].(bool)
+	kind := "text"
+	if mt == "Progress" || ct == "SearchResults" || ct == "Code" || ct == "ToolCall" {
+		kind = "progress"
+	}
+	if origin == "ChainOfThoughtSummary" || cot {
+		kind = "reasoning"
+	}
+	if name, args := extractToolFields(m); name != "" && len(args) > 0 {
+		kind = "tool"
+	}
+	return kind
+}
+
+func visibleAssistantSnapshot(m map[string]any) string {
+	author, _ := m["author"].(string)
+	mt, _ := m["messageType"].(string)
+	if author != "bot" || mt != "" || messageEventKind(m) != "text" {
+		return ""
+	}
+	text, _ := m["text"].(string)
+	return text
 }
 
 func extractToolFields(m map[string]any) (string, json.RawMessage) {

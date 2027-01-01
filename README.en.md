@@ -189,7 +189,7 @@ Everything is configured via environment variables; you can use `.env.example` a
 | `M365_CONTEXT_SIMILARITY` | `0.6` | Context-similarity reuse threshold (0-1, Jaccard similarity) |
 | `M365_LOG_LEVEL` | `info` | Log level |
 | `M365_ACCOUNT_DEFAULT_CONCURRENCY` | `8` | Max concurrent upstream calls per account; other accounts can still accept requests |
-| `M365_PUBLIC_IDENTITY_POLICY` | `false` | Master switch for the public identity policy; only enables identity presets plus body/reasoning/citation/streaming sanitization when explicitly set to `true` on Microsoft reverse-proxy channels |
+| `M365_PUBLIC_IDENTITY_POLICY` | `false` | Master switch for the public identity policy; enables identity presets and identity-related body/reasoning/streaming sanitization; ordinary citation marker cleanup is independent |
 
 ### Auto cleanup
 
@@ -215,6 +215,7 @@ Cloud conversations are treated as "cache entries": a session hit automatically 
 | `M365_TOOL_PLANNING_MODE` | `router` | Tool planning mode: `router` (gateway-routed planning) / `native` (cloud-native planning) |
 | `M365_MAX_TOOL_CALLS_PER_TURN` | `1` | Max parallel tool calls per turn (operations with side effects are automatically downgraded to serial) |
 | `M365_MAX_TOOL_ROUNDS` | `16` | Max tool rounds per request |
+| `M365_STRICT_MODEL` | `false` | Reject unknown model names; otherwise accept them for compatibility and log a warning |
 | `M365_CONTEXT_WINDOW` | `128000` | Context window |
 | `M365_MAX_OUTPUT_TOKENS` | `16384` | Max output tokens |
 | `M365_CHAT_TIMEOUT_SECONDS` | `120` | Chat timeout (seconds) |
@@ -224,6 +225,7 @@ Cloud conversations are treated as "cache entries": a session hit automatically 
 
 | Variable | Default | Description |
 |------|--------|------|
+| `M365_FORCE_IPV4` | `false` | Set to `1` to force IPv4 outbound dialing when IPv6 routing fails |
 | `M365_PROXY_POOL` | empty | Proxy list (comma- or newline-separated; supports http / https / socks5) |
 | `M365_PROXY_INSECURE_TLS` | — | Trust self-signed proxy certificates (`1` / `true`) |
 | `M365_PROXY_HEALTH_URL` | default probe address | Target used for proxy health checks |
@@ -477,6 +479,18 @@ By default the gateway automatically reuses sessions based on content (context p
 **Q5: Conversations show cross-talk / mixed-up context?**
 
 Session bindings are cleared automatically once they expire. If the local cache and the cloud are out of sync, you can manually delete the cloud conversation on the console's "Conversations" page; the gateway will clean up and rebuild the local binding along with it.
+
+**Q6: Why do reported quota or context percentages look inaccurate?**
+
+The upstream `remainingAllowance` field in `X-M365-Throttling` is raw metering data, not a gateway-verified live remaining request balance. Client context percentages typically depend on the configured window and local token estimates; they are not measurements of Microsoft's server-side cache.
+
+**Q7: Why can't the client access local project files?**
+
+The gateway cannot directly access the client's filesystem. In `router` mode, it translates client-declared tool calls; the client executes them subject to workspace permissions. Cloud tools in `native` mode do not automatically have local file access. If the issue persists, report the client version and redacted tool schemas and responses.
+
+**Q8: Are WorkIQ (email/Teams) and all optional Responses include fields supported?**
+
+Access to enterprise data depends on Microsoft account entitlement, tenant policy and upstream capabilities. No independent WorkIQ API or access to unauthorized data is promised. Extra Responses `include` fields are accepted, but this does not imply every optional extension (such as encrypted reasoning content) is produced.
 
 ## Contributing
 

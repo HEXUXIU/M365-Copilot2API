@@ -191,7 +191,7 @@ python manage.py stop     # 停止服务
 | `M365_CONTEXT_SIMILARITY` | `0.6` | 上下文相似度复用阈值（0~1，Jaccard 相似度） |
 | `M365_LOG_LEVEL` | `info` | 日志级别 |
 | `M365_ACCOUNT_DEFAULT_CONCURRENCY` | `8` | 每个账号同时进行的上游调用上限；其余账号仍可继续接收请求 |
-| `M365_PUBLIC_IDENTITY_POLICY` | `false` | 公开身份策略总开关；仅在微软反代渠道显式设为 `true` 时启用身份预设及正文、推理、引用和流式清洗 |
+| `M365_PUBLIC_IDENTITY_POLICY` | `false` | 公开身份策略总开关；显式启用身份预设及身份相关正文、推理和流式清洗；普通引用标记清理独立于此开关 |
 
 ### 自动清理
 
@@ -217,6 +217,7 @@ python manage.py stop     # 停止服务
 | `M365_TOOL_PLANNING_MODE` | `router` | 工具规划模式：`router`（网关路由规划）/ `native`（云端原生规划） |
 | `M365_MAX_TOOL_CALLS_PER_TURN` | `1` | 单轮最多并行工具调用数（有副作用操作自动降为串行） |
 | `M365_MAX_TOOL_ROUNDS` | `16` | 单次请求最大工具轮次 |
+| `M365_STRICT_MODEL` | `false` | 启用后拒绝未知模型名；默认兼容并记录警告 |
 | `M365_CONTEXT_WINDOW` | `128000` | 上下文窗口 |
 | `M365_MAX_OUTPUT_TOKENS` | `16384` | 最大输出 Token |
 | `M365_CHAT_TIMEOUT_SECONDS` | `120` | 聊天超时（秒） |
@@ -226,6 +227,7 @@ python manage.py stop     # 停止服务
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
+| `M365_FORCE_IPV4` | `false` | 设为 `1` 强制出站拨号使用 IPv4，可用于 IPv6 路由故障排查 |
 | `M365_PROXY_POOL` | 空 | 代理列表（逗号或换行分隔，支持 http / https / socks5） |
 | `M365_PROXY_INSECURE_TLS` | — | 信任自签代理证书（`1` / `true`） |
 | `M365_PROXY_HEALTH_URL` | 默认探测地址 | 代理健康检查目标 |
@@ -479,6 +481,18 @@ M365-Copilot2API/
 **Q5：对话出现串号 / 上下文错乱？**
 
 会话绑定在到期后会自动清除。若本地缓存与云端不同步，可在控制台「对话」页手动删除该云端对话，网关会连同本地绑定一起清理重建。
+
+**Q6：为什么上游配额或客户端上下文百分比不准确？**
+
+`X-M365-Throttling` 中的 `remainingAllowance` 是上游原始计量字段，并非经过网关核验的实时剩余调用次数；不要把它当作递减余额。客户端的上下文百分比通常基于网关声明的窗口及本地 token 估算，并不代表微软服务端实际缓存或剩余 token。请按客户端所选模型、上下文配置与实际请求大小核验。
+
+**Q7：为什么客户端不使用本地文件工具？**
+
+网关不直接访问客户端文件系统。`router` 模式负责转换客户端声明的工具调用，实际执行由 Claude Code、OpenCode、Codex 等客户端的工具和权限控制。确认客户端确实声明了读取/修改文件的工具，且给工作区授予权限；`native` 模式下微软云端工具不能自动访问客户端本地目录。若仍失败，请提供脱敏请求中的 tools、工具调用响应及客户端版本。
+
+**Q8：支持邮件、Teams 等 WorkIQ 数据或 Responses 的全部 include 扩展吗？**
+
+企业数据访问取决于微软账号授权、租户策略及上游能力。目前不承诺独立 WorkIQ API 或访问未授权数据。Responses 兼容层接收额外的 `include` 请求参数，但不承诺所有可选扩展（例如加密 reasoning 内容）均可生成。
 
 ## 贡献指南
 

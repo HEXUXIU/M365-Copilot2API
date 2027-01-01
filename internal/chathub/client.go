@@ -1191,9 +1191,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 							if !ok {
 								continue
 							}
-							author, _ := m["author"].(string)
-							text, _ := m["text"].(string)
-							mt, _ := m["messageType"].(string)
 							if m["contentGenerationProgressList"] != nil {
 								generated = appendGeneratedImages(generated, m)
 							}
@@ -1235,7 +1232,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 									}
 								}
 							}
-							if author == "bot" && mt == "" && text != "" {
+							if text := visibleAssistantSnapshot(m); text != "" {
 								// ChatHub often sends the first visible text as a full snapshot,
 								// followed by cursor deltas. Emit only the unseen suffix.
 								if err := emitSnapshot(text); err != nil {
@@ -1309,6 +1306,17 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 							return Result{}, fmt.Errorf("chathub result error: %s", status)
 						}
 					}
+					if final == "" {
+						if msgs, ok := item["messages"].([]any); ok {
+							for _, raw := range msgs {
+								if m, ok := raw.(map[string]any); ok {
+									if text := visibleAssistantSnapshot(m); text != "" {
+										final = text
+									}
+								}
+							}
+						}
+					}
 					if streamed.Len() == 0 && final == "" {
 						generated = appendFinalImages(generated, item)
 					}
@@ -1328,6 +1336,12 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				// before finalizeText delivers a missing tail. The type-2
 				// handler already rejects notice finals, so this only fires
 				// on frame-order anomalies.
+				if imageLimitDetected(final) {
+					return Result{}, ErrImageLimit
+				}
+				if IsContentPolicyBlock(final) {
+					return Result{}, ErrOffensiveContent
+				}
 				if rateLimited(final) {
 					return Result{}, ErrRateLimitNotice
 				}

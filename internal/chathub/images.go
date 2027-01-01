@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -45,6 +46,91 @@ func mayContainImageKey(raw json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+// Image quota denials can accompany a type-2 Success with no message.
+func imageMeteringError(info any) error {
+	items, _ := info.([]any)
+	for _, item := range items {
+		m, _ := item.(map[string]any)
+		if m["hasAccess"] != false {
+			continue
+		}
+		switch m["meterError"] {
+		case "ImageGenInsufficientTokensThrottled":
+			return ErrImageLimit
+		case "ImageGenSystemCapacityThrottled":
+			return ErrRateLimitNotice
+		}
+	}
+	return nil
+}
+
+// appendGeneratedImages only accepts generation output. The general imageURLs
+// walk also includes user attachments, tool results and search thumbnails.
+func appendGeneratedImages(dst []string, msg map[string]any) []string {
+	if author := msg["author"]; author != nil && author != "bot" {
+		return dst
+	}
+	isProgress := msg["contentType"] == "image" && msg["contentOrigin"] == "ImageGeneration"
+	if msg["contentType"] != "GraphicArt" && !isProgress {
+		return dst
+	}
+	progress, _ := msg["contentGenerationProgressList"].([]any)
+	for _, raw := range progress {
+		entry, _ := raw.(map[string]any)
+		if entry["contentType"] != "image" {
+			continue
+		}
+		// Some completed GraphicArt messages omit status. Explicit status
+		// must be Done (2), never a pending or failed preview.
+		if status, ok := entry["status"]; ok && status != float64(2) {
+			continue
+		}
+		refs, _ := entry["ImageReferenceUrls"].([]any)
+		for _, ref := range refs {
+			s, ok := ref.(string)
+			if ok && isGeneratedImageURL(s) && !slices.Contains(dst, s) {
+				dst = append(dst, s)
+			}
+		}
+	}
+	return dst
+}
+
+func isGeneratedImageURL(s string) bool {
+	if strings.HasPrefix(s, "data:image/") {
+		header, payload, ok := strings.Cut(s, ",")
+		return ok && strings.HasSuffix(header, ";base64") && strings.Trim(payload, "\r\n") != "" && isStdBase64Payload(payload)
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		return false
+	}
+	return imageExtPattern.MatchString(strings.ToLower(u.Path)) || imageExtPattern.MatchString(strings.ToLower(u.RawQuery))
+}
+
+// A final item can include the whole conversation, including old generations.
+func appendFinalImages(dst []string, item map[string]any) []string {
+	msgs, _ := item["messages"].([]any)
+	if index, ok := item["firstNewMessageIndex"]; ok {
+		n, ok := index.(float64)
+		if !ok || n < 0 || n > float64(len(msgs)) || n != float64(int(n)) {
+			return dst
+		}
+		msgs = msgs[int(n):]
+	}
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if m, _ := msgs[i].(map[string]any); m["author"] == "user" {
+			msgs = msgs[i+1:]
+			break
+		}
+	}
+	for _, raw := range msgs {
+		m, _ := raw.(map[string]any)
+		dst = appendGeneratedImages(dst, m)
+	}
+	return dst
 }
 
 func imageURLs(raw []json.RawMessage) []string {

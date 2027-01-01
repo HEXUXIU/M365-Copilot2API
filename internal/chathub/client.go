@@ -937,6 +937,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	var throttling any
 	var rawResult string
 	var events []json.RawMessage
+	var generated []string
 	var suggestions []SuggestedResponse
 	seenStreamTools := map[string]bool{}
 	var reasoningBuf strings.Builder
@@ -1177,6 +1178,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 							author, _ := m["author"].(string)
 							text, _ := m["text"].(string)
 							mt, _ := m["messageType"].(string)
+							if m["contentGenerationProgressList"] != nil {
+								generated = appendGeneratedImages(generated, m)
+							}
 							if o, ok := m["offense"].(string); ok && o != "" && o != "Unknown" && o != "None" {
 								offense = o
 							}
@@ -1282,6 +1286,15 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 								return Result{}, ErrOffensiveContent
 							}
 						}
+						// Do not emit an upstream failure message as assistant text.
+						status := strings.TrimSpace(rawResult)
+						switch strings.ToLower(status) {
+						case "internalerror", "error", "failure", "failed", "canceled", "cancelled":
+							return Result{}, fmt.Errorf("chathub result error: %s", status)
+						}
+					}
+					if streamed.Len() == 0 && final == "" {
+						generated = appendFinalImages(generated, item)
 					}
 				}
 				// completion frame often follows; keep reading a bit but we already have content
@@ -1289,7 +1302,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 			}
 
 			if int(t) == 3 {
-				if errObj, ok := obj["error"].(map[string]any); ok {
+				if errObj := obj["error"]; errObj != nil && errObj != "" {
 					return Result{}, fmt.Errorf("chathub completion error: %v", errObj)
 				}
 				phase = PhaseCompleted
@@ -1321,14 +1334,26 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				if rateLimited(text) {
 					return Result{}, ErrRateLimitNotice
 				}
-				if text == "" && len(imageURLs(events)) == 0 {
-					return Result{}, ErrEmptyCompletion
-				}
 				if offense != "" {
 					return Result{}, ErrOffensiveContent
 				}
 				if IsContentPolicyBlock(text) {
 					return Result{}, ErrOffensiveContent
+				}
+				derived := &derivedEvents{}
+				if text == "" {
+					if err := imageMeteringError(meteringInformation); err != nil {
+						return Result{}, err
+					}
+					// Text streams have no image delivery channel. Keep their
+					// existing empty-completion error and retry behavior.
+					success := rawResult == "" || strings.EqualFold(strings.TrimSpace(rawResult), "Success")
+					if !success || onDelta != nil || onEvent != nil || len(generated) == 0 {
+						return Result{}, ErrEmptyCompletion
+					}
+					// Return exactly the resources that justified success, even
+					// if an earlier search event also carried a thumbnail.
+					derived.images, derived.imgDone = generated, true
 				}
 				result := Result{
 					Text:                      text,
@@ -1347,7 +1372,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					References:                references,
 					RawResult:                 rawResult,
 					Events:                    events,
-					derived:                   &derivedEvents{},
+					derived:                   derived,
 					Timestamps:                ts,
 				}
 				if c.Pool != nil {

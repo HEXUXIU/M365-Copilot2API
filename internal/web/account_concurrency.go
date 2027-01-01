@@ -160,6 +160,7 @@ func (s *Server) chatWithAccount(ctx context.Context, accountID string, account 
 	s.applyAccountDefaults(accountID, &account, &request)
 	result, err := s.accountClient(accountID).Chat(ctx, account, request)
 	s.markAccountResult(accountID, err)
+	s.recordModelDenial(accountID, request, err)
 	return result, err
 }
 
@@ -175,6 +176,7 @@ func (s *Server) chatWithAccountEvents(ctx context.Context, accountID string, ac
 	s.applyAccountDefaults(accountID, &account, &request)
 	result, err := s.accountClient(accountID).ChatWithEvents(ctx, account, request, onEvent)
 	s.markAccountResult(accountID, err)
+	s.recordModelDenial(accountID, request, err)
 	return result, err
 }
 
@@ -190,5 +192,6 @@ func (s *Server) chatWithAccountReasoning(ctx context.Context, accountID string,
 	s.applyAccountDefaults(accountID, &account, &request)
 	result, err := s.accountClient(accountID).ChatWithReasoning(ctx, account, request, onDelta, onReasoning)
 	s.markAccountResult(accountID, err)
+	s.recordModelDenial(accountID, request, err)
 	return result, err
 }

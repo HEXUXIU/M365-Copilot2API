@@ -834,7 +834,10 @@ func (s *Server) adminKeys(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, 404, "not_found", "key not found")
 			return
 		}
-		jsonOut(w, map[string]string{"status": "deleted"})
+		if s.accountPool != nil {
+		s.accountPool.ClearAccountModelDenials(body.ID)
+	}
+	jsonOut(w, map[string]string{"status": "deleted"})
 	case http.MethodPut:
 		var b struct {
 			ID      string `json:"id"`
@@ -1138,6 +1141,9 @@ func (s *Server) provisionAccount(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusInternalServerError, "upsert_error", err.Error())
 		return
 	}
+	if s.accountPool != nil {
+		s.accountPool.ClearAccountModelDenials(acc.ID)
+	}
 	jsonOut(w, map[string]any{"status": "provisioned", "account": map[string]any{
 		"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName,
 		"status": acc.Status, "expiresAt": acc.ExpiresAt,
@@ -1351,6 +1357,9 @@ func (s *Server) callbackPKCE(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	p.Status = "authenticated"
+	if s.accountPool != nil {
+		s.accountPool.ClearAccountModelDenials(acc.ID)
+	}
 	p.Account = map[string]any{"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName, "status": acc.Status, "oid": acc.OID, "tid": acc.TID, "accountType": acc.AccountType}
 	s.pkce[state] = p
 	s.mu.Unlock()
@@ -1845,11 +1854,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 	defer cancel()
 	chatSettings := s.settings.get()
-	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{
-		AccessToken: acc.AccessToken,
-		OID:         acc.OID,
-		TID:         acc.TID,
-	}, chathub.Request{
+	nativeReq := chathub.Request{
 		Text:                  text,
 		Tone:                  body.Tone,
 		ConversationID:        body.ConversationID,
@@ -1861,6 +1866,9 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 		PreviousMessages:      body.PreviousMessages,
 		ConnectedFederatedIDs: body.ConnectedFederatedIDs,
 		FeatureFlags:          s.featureFlags(),
+	}
+	acc, res, err := s.chatWithModelFailover(ctx, acc, nativeReq, !explicitAccount && body.AccountID == "", func() bool { return true }, func(attemptCtx context.Context, selected auth.AccountToken) (chathub.Result, error) {
+		return s.chatWithAccount(attemptCtx, selected.ID, accountForToken(selected), nativeReq)
 	})
 	if err != nil {
 		originalErr := err
@@ -2603,7 +2611,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 	defer cancel()
-	account := chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}
+	account := accountForToken(acc)
+	modelFailoverEligible := !explicitAccount && !convReused && body.AccountID == "" && body.ConversationID == "" && body.SessionID == ""
 	localeInfo := parseLocaleFromHeaders(r)
 	// The stream is opened by the actual response path below. Do not emit a
 	// tool preamble here: a request may contain tools in its schema while still
@@ -2742,7 +2751,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			detector = newDetector()
 			first = true
 		}
-		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, consume)
+		acc, res, err := s.chatWithModelFailover(ctx, acc, answerReq, modelFailoverEligible, func() bool { return !sw.isCommitted() }, func(attemptCtx context.Context, selected auth.AccountToken) (chathub.Result, error) {
+			resetStreamState()
+			return s.chatWithAccountEvents(attemptCtx, selected.ID, accountForToken(selected), answerReq, consume)
+		})
+		account = accountForToken(acc)
 		if err != nil && !sw.isCommitted() && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
@@ -2771,6 +2784,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
+					account = accountForToken(next)
 					err = nil
 					succeeded = true
 					break
@@ -2786,6 +2800,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				}
 				err = err2
 				acc = next
+				account = accountForToken(next)
 				break
 			}
 			if !succeeded && isThrottledForFailover(err) && len(attempted) > 1 {
@@ -2818,6 +2833,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
+					account = accountForToken(next)
 					err = nil
 				} else {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
@@ -3006,10 +3022,16 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// remains tool-agnostic; it only validates and serializes the decision.
 	if planningMode == "router" && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
 		routePrompt := modelToolRouterPrompt(answerPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
-		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableCodeInterpreter: true})
+		routeReq := chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableCodeInterpreter: true}
+		var routeRes chathub.Result
+		var routeErr error
+		acc, routeRes, routeErr = s.chatWithModelFailover(ctx, acc, routeReq, modelFailoverEligible, func() bool { return true }, func(attemptCtx context.Context, selected auth.AccountToken) (chathub.Result, error) {
+			return s.chatWithAccount(attemptCtx, selected.ID, accountForToken(selected), routeReq)
+		})
+		account = accountForToken(acc)
 		if routeErr != nil {
 			s.accountPool.MarkFailure(acc.ID, routeErr, s.getRateLimitCooldown())
-			if IsFailoverRetriable(routeErr) {
+			if modelFailoverEligible && modelFailoverSafe(routeReq) && !errors.Is(routeErr, chathub.ErrModelNotEntitled) && IsFailoverRetriable(routeErr) {
 				next, nerr := s.nextHealthyAccount(acc.ID)
 				if nerr == nil {
 					ctx2, cancel2 := s.failoverContext(ctx)
@@ -3024,6 +3046,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if routeErr != nil {
+				if errors.Is(routeErr, chathub.ErrModelNotEntitled) {
+					writeUpstreamErrorWithAccount(w, routeErr, acc.ID)
+					return
+				}
 				msg := upstreamError(routeErr)
 				if IsRateLimited(routeErr) {
 					msg = "upstream is rate limiting; try again shortly"
@@ -3164,6 +3190,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
+					account = accountForToken(next)
 					err = nil
 					break
 				}
@@ -3171,6 +3198,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
 					err = err2
 					acc = next
+					account = accountForToken(next)
 					continue
 				}
 				s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
@@ -3179,6 +3207,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				}
 				err = err2
 				acc = next
+				account = accountForToken(next)
 				break
 			}
 			if err != nil && isThrottledForFailover(err) {
@@ -3207,6 +3236,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
+					account = accountForToken(next)
 					err = nil
 				} else {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
@@ -3308,7 +3338,10 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			_ = sw2.raw(": m365-metrics " + mustJSON(res.Timestamps) + "\n\n")
 		}
 	} else {
-		res, err = s.chatWithAccount(ctx, acc.ID, account, answerReq)
+		acc, res, err = s.chatWithModelFailover(ctx, acc, answerReq, modelFailoverEligible, func() bool { return true }, func(attemptCtx context.Context, selected auth.AccountToken) (chathub.Result, error) {
+			return s.chatWithAccount(attemptCtx, selected.ID, accountForToken(selected), answerReq)
+		})
+		account = accountForToken(acc)
 		if IsEmptyCompletion(err) && tone != "magic" {
 			log.Printf("[tone-fallback] tone=%q returned empty, retrying with magic", tone)
 			magicReq := answerReq
@@ -3342,6 +3375,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
+					account = accountForToken(next)
 					err = nil
 					break
 				}
@@ -3349,6 +3383,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
 					err = err2
 					acc = next
+					account = accountForToken(next)
 					continue
 				}
 				s.accountPool.MarkFailure(next.ID, err2, s.getRateLimitCooldown())
@@ -3357,6 +3392,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				}
 				err = err2
 				acc = next
+				account = accountForToken(next)
 				break
 			}
 			if err != nil && isThrottledForFailover(err) {
@@ -3385,6 +3421,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					s.accountPool.MarkSuccess(next.ID)
 					res = res2
 					acc = next
+					account = accountForToken(next)
 					err = nil
 				} else {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())

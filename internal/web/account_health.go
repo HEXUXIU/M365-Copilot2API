@@ -491,6 +491,7 @@ type accountHealth struct {
 	lastThrottling         map[string]any
 	authFailReason         map[string]string
 	quotaAttempts          map[string]int
+	modelDenied            map[modelDenialCacheKey]time.Time
 	lastCategory           ErrorCategory
 	lastCategoryAt         time.Time
 }
@@ -509,6 +510,7 @@ func newAccountHealth() *accountHealth {
 		lastThrottling:         map[string]any{},
 		authFailReason:         map[string]string{},
 		quotaAttempts:          map[string]int{},
+		modelDenied:            map[modelDenialCacheKey]time.Time{},
 	}
 }
 
@@ -1020,6 +1022,7 @@ func (h *accountHealth) ClearAllCooldowns() {
 	h.lastThrottling = map[string]any{}
 	h.authFailReason = map[string]string{}
 	h.quotaAttempts = map[string]int{}
+	h.modelDenied = map[modelDenialCacheKey]time.Time{}
 	ResetGlobalCircuit()
 }
 
@@ -1058,4 +1061,73 @@ func (h *accountHealth) AnyRateLimited() bool {
 		}
 	}
 	return false
+}
+
+const modelNotEntitledTTL = time.Hour
+
+type modelDenialCacheKey struct {
+	accountID string
+	tone string
+}
+
+func modelDenialKey(accountID, tone string) modelDenialCacheKey {
+	return modelDenialCacheKey{accountID, strings.ToLower(strings.TrimSpace(tone))}
+}
+
+func (h *accountHealth) MarkModelNotEntitled(accountID, tone string) {
+	if accountID == "" || strings.TrimSpace(tone) == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.modelDenied == nil {
+		h.modelDenied = map[modelDenialCacheKey]time.Time{}
+	}
+	now := time.Now()
+	for k, until := range h.modelDenied {
+		if !now.Before(until) {
+			delete(h.modelDenied, k)
+		}
+	}
+	h.modelDenied[modelDenialKey(accountID, tone)] = now.Add(modelNotEntitledTTL)
+}
+
+func (h *accountHealth) ClearModelNotEntitled(accountID, tone string) {
+	if accountID == "" || strings.TrimSpace(tone) == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.modelDenied, modelDenialKey(accountID, tone))
+}
+
+func (h *accountHealth) ClearAccountModelDenials(accountID string) {
+	if accountID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for k := range h.modelDenied {
+		if k.accountID == accountID {
+			delete(h.modelDenied, k)
+		}
+	}
+}
+
+func (h *accountHealth) IsModelDenied(accountID, tone string) bool {
+	if accountID == "" || strings.TrimSpace(tone) == "" {
+		return false
+	}
+	key := modelDenialKey(accountID, tone)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	until, ok := h.modelDenied[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(h.modelDenied, key)
+		return false
+	}
+	return true
 }

@@ -834,10 +834,7 @@ func (s *Server) adminKeys(w http.ResponseWriter, r *http.Request) {
 			writeOpenAIError(w, 404, "not_found", "key not found")
 			return
 		}
-		if s.accountPool != nil {
-		s.accountPool.ClearAccountModelDenials(body.ID)
-	}
-	jsonOut(w, map[string]string{"status": "deleted"})
+		jsonOut(w, map[string]string{"status": "deleted"})
 	case http.MethodPut:
 		var b struct {
 			ID      string `json:"id"`
@@ -1110,6 +1107,9 @@ func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	if err := s.tokens.Delete(body.ID); err != nil {
 		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
+	}
+	if s.accountPool != nil {
+		s.accountPool.ClearAccountModelDenials(body.ID)
 	}
 	jsonOut(w, map[string]string{"status": "deleted"})
 }
@@ -3046,6 +3046,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if routeErr != nil {
+				log.Printf("[tool-router] failed account=%s category=%s", acc.ID, ClassifyError(routeErr))
 				if errors.Is(routeErr, chathub.ErrModelNotEntitled) {
 					writeUpstreamErrorWithAccount(w, routeErr, acc.ID)
 					return

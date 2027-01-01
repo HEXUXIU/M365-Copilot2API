@@ -35,6 +35,8 @@ type AccountToken struct {
 	TID               string    `json:"tid,omitempty"`
 	ClientID          string    `json:"clientId,omitempty"`
 	BoundProxy        string    `json:"boundProxy,omitempty"`
+	AccountType       string    `json:"accountType,omitempty"`
+	AnchorMailbox     string    `json:"anchorMailbox,omitempty"`
 }
 
 type Cache struct {
@@ -420,12 +422,20 @@ func (s *Store) UpdateRefreshToken(id, refreshToken string) error {
 func (s *Store) Upsert(tok TokenSet) (AccountToken, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if IsConsumerTenant(tok.TenantID) {
+		tok.AccountType = "consumer"
+		tok.TenantID = ConsumerChatTenantID
+	}
 	id := tok.HomeOID
 	if id == "" {
 		id = tok.Email
 	}
 	if id == "" {
 		id = fmt.Sprintf("account-%s-%04x", time.Now().Format("150405"), cryptoRandUint16())
+	}
+	clientID := ClientID()
+	if tok.AccountType == "consumer" {
+		clientID = DefaultClientID
 	}
 	acc := AccountToken{
 		ID:           id,
@@ -438,10 +448,21 @@ func (s *Store) Upsert(tok TokenSet) (AccountToken, error) {
 		UpdatedAt:    time.Now(),
 		OID:          firstNonEmpty(tok.HomeOID, id),
 		TID:          tok.TenantID,
-		ClientID:     ClientID(),
+		ClientID:     clientID,
+		AccountType:  tok.AccountType,
 	}
 	found := false
 	for i, existing := range s.data.Accounts {
+		// Personal and work identities may share an email address. Never
+		// carry refresh tokens or preferences between those account types.
+		existingConsumer := existing.AccountType == "consumer" || IsConsumerTenant(existing.TID)
+		consumer := acc.AccountType == "consumer"
+		if existingConsumer != consumer {
+			if existing.ID == acc.ID {
+				return AccountToken{}, fmt.Errorf("account ID collision between work and personal identities")
+			}
+			continue
+		}
 		if existing.ID == acc.ID || (acc.Email != "" && existing.Email == acc.Email) {
 			if acc.RefreshToken == "" {
 				acc.RefreshToken = existing.RefreshToken
@@ -459,6 +480,12 @@ func (s *Store) Upsert(tok TokenSet) (AccountToken, error) {
 			}
 			if acc.BoundProxy == "" {
 				acc.BoundProxy = existing.BoundProxy
+			}
+			if acc.AccountType == "" {
+				acc.AccountType = existing.AccountType
+			}
+			if acc.AnchorMailbox == "" {
+				acc.AnchorMailbox = existing.AnchorMailbox
 			}
 			s.data.Accounts[i] = acc
 			found = true
@@ -584,14 +611,24 @@ func (s *Store) refreshInflight(acc AccountToken) (AccountToken, error) {
 	f := &inflightRefresh{done: make(chan struct{})}
 	s.inflight[acc.ID] = f
 	s.mu.Unlock()
-	endpoint := TokenEndpoint()
-	if acc.ClientID == DeviceClientID() {
-		endpoint = DeviceTokenEndpoint()
+	var tok TokenSet
+	var err error
+	if acc.AccountType == "consumer" {
+		if acc.AnchorMailbox != "" {
+			tok, err = RefreshConsumer(acc.RefreshToken, acc.AnchorMailbox, acc.OID)
+		} else {
+			tok, err = RefreshWithOptions(acc.RefreshToken, acc.ClientID, ConsumerScope(), ConsumerTokenEndpoint(), acc.OID, ConsumerMSATenantID)
+		}
+	} else {
+		endpoint := TokenEndpoint()
+		if acc.ClientID == DeviceClientID() {
+			endpoint = DeviceTokenEndpoint()
+		}
+		if acc.TID != "" && acc.ClientID != DeviceClientID() && strings.Contains(endpoint, "/common/") {
+			endpoint = strings.Replace(endpoint, "/common/", "/"+acc.TID+"/", 1)
+		}
+		tok, err = Refresh(acc.RefreshToken, acc.ClientID, endpoint, acc.OID, acc.TID)
 	}
-	if acc.TID != "" && acc.ClientID != DeviceClientID() && strings.Contains(endpoint, "/common/") {
-		endpoint = strings.Replace(endpoint, "/common/", "/"+acc.TID+"/", 1)
-	}
-	tok, err := Refresh(acc.RefreshToken, acc.ClientID, endpoint, acc.OID, acc.TID)
 	if err != nil {
 		s.mu.Lock()
 		for i, a := range s.data.Accounts {

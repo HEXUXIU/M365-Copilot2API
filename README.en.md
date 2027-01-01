@@ -157,7 +157,10 @@ Running the binary directly listens only on the internal network at `http://127.
 Open the console in your browser (default `http://127.0.0.1:4141`):
 
 1. Log in with the admin password (changing the password is **mandatory on first login**; default password is `admin123`).
-2. On the "Accounts" page, click **Start Authorization**:
+2. On the "Accounts" page, select the **Account type** and click **Start Authorization**:
+   - **Work / School (M365 Copilot)**: Commercial / education subscriptions.
+   - **Personal / Family / Premium (copilot.com)**: Personal Microsoft accounts (MSA, including Family / Premium).
+   - The gateway automatically uses the matching OAuth tenant and ChatHub parameters, and transparently skips accounts lacking entitlement for a requested model during failover.
    - A new browser window will pop up and redirect to the Microsoft sign-in page.
    - Complete the sign-in with your M365 account.
    - After signing in, the popup window will show a blank page or an error page — **this is expected**, because the callback endpoint isn't a real website and the authorization **is not yet complete**.

@@ -11,6 +11,50 @@ const DefaultAuthority = "https://login.microsoftonline.com/common"
 const DefaultRedirectURI = "https://login.microsoftonline.com/common/oauth2/nativeclient"
 const DefaultScope = "openid profile offline_access https://substrate.office.com/sydney/.default"
 
+// Consumer (Microsoft 365 Personal / Family / Premium via copilot.com) defaults.
+const ConsumerMSATenantID = "9188040d-6c67-4c5b-b112-36a304b66dad"
+const ConsumerChatTenantID = "84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa"
+const ConsumerAuthorityURL = "https://login.microsoftonline.com/" + ConsumerMSATenantID
+const ConsumerScopeDefault = "openid profile offline_access https://substrate.office.com/sydney/v2/.default"
+const ConsumerOrigin = "https://copilot.com"
+const ConsumerLicenseType = "Free"
+const ConsumerScenario = "OfficeWebFreeConsumerCopilot"
+const ConsumerBrokerID = "4765445b-32c6-49b0-83e6-1d93765276ca"
+const ConsumerBrokerRedir = "https://copilot.com/spalanding"
+const ConsumerChatRedir = "brk-multihub://outlook.office.com"
+
+func ConsumerAuthority() string {
+	if v := os.Getenv("M365_CONSUMER_AUTHORITY"); v != "" {
+		return v
+	}
+	return ConsumerAuthorityURL
+}
+
+func ConsumerScope() string {
+	if v := os.Getenv("M365_CONSUMER_SCOPE"); v != "" {
+		return v
+	}
+	return ConsumerScopeDefault
+}
+
+func ConsumerAuthorizeEndpoint() string {
+	if v := os.Getenv("M365_CONSUMER_AUTHORIZE_ENDPOINT"); v != "" {
+		return v
+	}
+	return ConsumerAuthority() + "/oauth2/v2.0/authorize"
+}
+
+func ConsumerTokenEndpoint() string {
+	if v := os.Getenv("M365_CONSUMER_TOKEN_ENDPOINT"); v != "" {
+		return v
+	}
+	return ConsumerAuthority() + "/oauth2/v2.0/token"
+}
+
+func IsConsumerTenant(tid string) bool {
+	return tid == ConsumerMSATenantID || tid == ConsumerChatTenantID
+}
+
 func ClientID() string {
 	if v := os.Getenv("M365_BROWSER_CLIENT_ID"); v != "" {
 		return v
